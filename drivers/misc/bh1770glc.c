@@ -12,6 +12,8 @@
 #include <linux/module.h>
 #include <linux/i2c.h>
 #include <linux/interrupt.h>
+#include <linux/irq.h>
+#include <linux/mod_devicetable.h>
 #include <linux/mutex.h>
 #include <linux/platform_data/bh1770glc.h>
 #include <linux/regulator/consumer.h>
@@ -118,7 +120,7 @@
 #define PROX_IGNORE_LUX_LIMIT	500
 
 struct bh1770_chip {
-	struct bh1770_platform_data	*pdata;
+	const struct bh1770_platform_data *pdata;
 	char				chipname[10];
 	u8				revision;
 	struct i2c_client		*client;
@@ -1162,9 +1164,15 @@ static const struct attribute_group bh1770_attribute_group = {
 	.attrs = sysfs_attrs
 };
 
+static const struct bh1770_platform_data bh1770_default_pdata = {
+	.led_def_curr		= BH1770_LED_50mA,
+	.glass_attenuation	= BH1770_NEUTRAL_GA,
+};
+
 static int bh1770_probe(struct i2c_client *client)
 {
 	struct bh1770_chip *chip;
+	unsigned long irqflags;
 	int err;
 
 	chip = devm_kzalloc(&client->dev, sizeof *chip, GFP_KERNEL);
@@ -1178,12 +1186,7 @@ static int bh1770_probe(struct i2c_client *client)
 	init_waitqueue_head(&chip->wait);
 	INIT_DELAYED_WORK(&chip->prox_work, bh1770_prox_work);
 
-	if (client->dev.platform_data == NULL) {
-		dev_err(&client->dev, "platform data is mandatory\n");
-		return -EINVAL;
-	}
-
-	chip->pdata		= client->dev.platform_data;
+	chip->pdata		= client->dev.platform_data ?: &bh1770_default_pdata;
 	chip->lux_calib		= BH1770_LUX_NEUTRAL_CALIB_VALUE;
 	chip->lux_rate_index	= BH1770_LUX_DEFAULT_RATE;
 	chip->lux_threshold_lo	= BH1770_LUX_DEF_THRES;
@@ -1256,17 +1259,20 @@ static int bh1770_probe(struct i2c_client *client)
 	 * level triggering doesn't work always correctly with power
 	 * management. Select both
 	 */
+	irqflags = IRQF_ONESHOT;
+	if (!irq_get_trigger_type(client->irq))
+		irqflags |= IRQF_TRIGGER_FALLING | IRQF_TRIGGER_LOW;
 	err = request_threaded_irq(client->irq, NULL,
-				bh1770_irq,
-				IRQF_TRIGGER_FALLING | IRQF_ONESHOT |
-				IRQF_TRIGGER_LOW,
+				bh1770_irq, irqflags,
 				"bh1770", chip);
 	if (err) {
 		dev_err(&client->dev, "could not get IRQ %d\n",
 			client->irq);
 		goto fail2;
 	}
-	regulator_bulk_disable(ARRAY_SIZE(chip->regs), chip->regs);
+	pm_runtime_idle(&client->dev);
+	if (!pm_runtime_suspended(&client->dev))
+		regulator_bulk_disable(ARRAY_SIZE(chip->regs), chip->regs);
 	return err;
 fail2:
 	sysfs_remove_group(&chip->client->dev.kobj,
@@ -1368,6 +1374,13 @@ static const struct i2c_device_id bh1770_id[] = {
 
 MODULE_DEVICE_TABLE(i2c, bh1770_id);
 
+static const struct of_device_id bh1770_of_match[] = {
+	{ .compatible = "rohm,bh1770glc" },
+	{ .compatible = "osram,sfh7770" },
+	{ }
+};
+MODULE_DEVICE_TABLE(of, bh1770_of_match);
+
 static const struct dev_pm_ops bh1770_pm_ops = {
 	SET_SYSTEM_SLEEP_PM_OPS(bh1770_suspend, bh1770_resume)
 	SET_RUNTIME_PM_OPS(bh1770_runtime_suspend, bh1770_runtime_resume, NULL)
@@ -1376,6 +1389,7 @@ static const struct dev_pm_ops bh1770_pm_ops = {
 static struct i2c_driver bh1770_driver = {
 	.driver	  = {
 		.name	= "bh1770glc",
+		.of_match_table = bh1770_of_match,
 		.pm	= &bh1770_pm_ops,
 	},
 	.probe    = bh1770_probe,

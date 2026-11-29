@@ -207,6 +207,24 @@ int rapuyama_pmic_adc(unsigned int ch, u16 *raw)
 }
 EXPORT_SYMBOL_GPL(rapuyama_pmic_adc);
 
+#define PMIC_REG_STATUS	0x16
+#define PMIC_PWRKEY	BIT(0)
+
+int rapuyama_pmic_pwrkey(bool *down)
+{
+	struct rapuyama_wdt *rw = READ_ONCE(rapuyama_pmic);
+	u16 v;
+	int ret;
+
+	if (!rw)
+		return -EPROBE_DEFER;
+	ret = rapuyama_cbus_read(rw, PMIC_DEV, PMIC_REG_STATUS, &v);
+	if (!ret)
+		*down = v & PMIC_PWRKEY;
+	return ret;
+}
+EXPORT_SYMBOL_GPL(rapuyama_pmic_pwrkey);
+
 /* all hw channels raw, to tell which is which (vbat, btemp, bsi, vchar) */
 static ssize_t adc_show(struct device *dev, struct device_attribute *attr,
 			char *buf)

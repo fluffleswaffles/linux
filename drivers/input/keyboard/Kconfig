@@ -694,6 +694,13 @@ config KEYBOARD_RAPUYAMA
 	  Polled driver for the TC3589x keypad chip of the Nokia E6, keeping
 	  the setup the boot OS left in it.
 
+config KEYBOARD_RAPUYAMA_PWRKEY
+	tristate "Nokia E6 (RapuYama) power key"
+	depends on RAPUYAMA_WATCHDOG && OF
+	help
+	  Polled driver for the power key of the Nokia E6, read from the
+	  gazoo pmic.
+
 config KEYBOARD_TC3589X
 	tristate "TC3589X Keypad support"
 	depends on MFD_TC3589X

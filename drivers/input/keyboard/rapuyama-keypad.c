@@ -5,16 +5,19 @@
  * The mainline tc3589x mfd + keypad drivers reset and reprogram the keypad
  * module, after that this chip NACKs every keypad register (KBDIC/KBDMSK,
  * even writes). So this driver keeps the setup Symbian left in the chip and
- * only does what /bin/keyscan proved on the phone: poll the event FIFO
- * (0x10), then clear the keypad irqs (0x08 = 3). Polling also avoids the irq
- * line (gpio 42), whose polarity setting in gpio-rapuyama is a guess.
+ * only does what /bin/keyscan proved on the phone: read the event FIFO
+ * (0x10), then clear the keypad irqs (0x08 = 3). With an interrupt in the DT
+ * (gpio 42, one falling edge per press and per release, checked 29.11.2026)
+ * it reads on the edge, else it polls.
  *
  * FIFO byte: bit 7 = release, bits 4-6 = row, bits 0-3 = col, 0x7f = empty.
  */
 
+#include <linux/devm-helpers.h>
 #include <linux/i2c.h>
 #include <linux/input.h>
 #include <linux/input/matrix_keypad.h>
+#include <linux/interrupt.h>
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
 
@@ -26,12 +29,14 @@
 #define RK_POLL_MS	20
 #define RK_IDLE_MS	40	/* no key for RK_FAST_POLLS polls */
 #define RK_FAST_POLLS	25
+#define RK_RECHECK_MS	100	/* a missed edge would leave the line low */
 
 struct rapuyama_keypad {
 	struct i2c_client *client;
 	struct input_dev *input;
 	unsigned int rows, cols, row_shift;
 	unsigned int fast;	/* polls left at RK_POLL_MS */
+	struct delayed_work recheck;
 };
 
 /* returns how many events were in the FIFO */
@@ -70,6 +75,29 @@ static void rapuyama_keypad_poll(struct input_dev *input)
 	else if (kp->fast)
 		kp->fast--;
 	input_set_poll_interval(input, kp->fast ? RK_POLL_MS : RK_IDLE_MS);
+}
+
+static irqreturn_t rapuyama_keypad_irq(int irq, void *data)
+{
+	struct rapuyama_keypad *kp = data;
+
+	while (rapuyama_keypad_drain(kp, true))
+		;
+	mod_delayed_work(system_wq, &kp->recheck,
+			 msecs_to_jiffies(RK_RECHECK_MS));
+	return IRQ_HANDLED;
+}
+
+static void rapuyama_keypad_recheck(struct work_struct *work)
+{
+	struct rapuyama_keypad *kp = container_of(to_delayed_work(work),
+						  struct rapuyama_keypad,
+						  recheck);
+
+	disable_irq(kp->client->irq);
+	while (rapuyama_keypad_drain(kp, true))
+		;
+	enable_irq(kp->client->irq);
 }
 
 static int rapuyama_keypad_probe(struct i2c_client *client)
@@ -116,10 +144,12 @@ static int rapuyama_keypad_probe(struct i2c_client *client)
 		__set_bit(ret, kp->input->keybit);
 	input_set_drvdata(kp->input, kp);
 
-	ret = input_setup_polling(kp->input, rapuyama_keypad_poll);
-	if (ret)
-		return ret;
-	input_set_poll_interval(kp->input, RK_POLL_MS);
+	if (client->irq <= 0) {
+		ret = input_setup_polling(kp->input, rapuyama_keypad_poll);
+		if (ret)
+			return ret;
+		input_set_poll_interval(kp->input, RK_POLL_MS);
+	}
 
 	/* whatever Symbian left in the FIFO */
 	rapuyama_keypad_drain(kp, false);
@@ -127,8 +157,25 @@ static int rapuyama_keypad_probe(struct i2c_client *client)
 	ret = input_register_device(kp->input);
 	if (ret)
 		return ret;
-	dev_info(dev, "%ux%u matrix, polled every %d ms (%d ms idle)\n",
-		 kp->rows, kp->cols, RK_POLL_MS, RK_IDLE_MS);
+	if (client->irq <= 0) {
+		dev_info(dev, "%ux%u matrix, polled every %d ms (%d ms idle)\n",
+			 kp->rows, kp->cols, RK_POLL_MS, RK_IDLE_MS);
+		return 0;
+	}
+
+	ret = devm_delayed_work_autocancel(dev, &kp->recheck,
+					   rapuyama_keypad_recheck);
+	if (ret)
+		return ret;
+	ret = devm_request_threaded_irq(dev, client->irq, NULL,
+					rapuyama_keypad_irq, IRQF_ONESHOT,
+					"rapuyama-keypad", kp);
+	if (ret)
+		return dev_err_probe(dev, ret, "irq %d\n", client->irq);
+	/* an edge between the drain above and the request */
+	mod_delayed_work(system_wq, &kp->recheck, 0);
+	dev_info(dev, "%ux%u matrix, irq %d\n", kp->rows, kp->cols,
+		 client->irq);
 	return 0;
 }
 
@@ -147,5 +194,5 @@ static struct i2c_driver rapuyama_keypad_driver = {
 };
 module_i2c_driver(rapuyama_keypad_driver);
 
-MODULE_DESCRIPTION("Nokia E6 (RapuYama) TC3589x keypad, polled");
+MODULE_DESCRIPTION("Nokia E6 (RapuYama) TC3589x keypad");
 MODULE_LICENSE("GPL");

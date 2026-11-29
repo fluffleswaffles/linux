@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * Nokia E6 touchscreen: Atmel maXTouch on i2c 0x4a (atmel_qt.dll). Polled and
- * keeps what Symbian left in the chip, the only write wakes T7 if it sleeps
+ * Nokia E6 touchscreen: Atmel maXTouch on i2c 0x4a (atmel_qt.dll). Keeps what
+ * Symbian left in the chip, the only write wakes T7 if it sleeps. Reads on the
+ * CHG edge with an interrupt in the DT (pin 105 = egpio 123), else it polls
  */
 
+#include <linux/devm-helpers.h>
 #include <linux/i2c.h>
 #include <linux/input.h>
+#include <linux/interrupt.h>
 #include <linux/input/mt.h>
 #include <linux/input/touchscreen.h>
 #include <linux/mod_devicetable.h>
@@ -23,6 +26,7 @@
 #define MXT_FAST_POLLS	50
 #define MXT_DRAIN	16	/* messages per poll at most */
 #define MXT_SLOTS	10
+#define MXT_RECHECK_MS	100	/* a missed edge would leave CHG low */
 
 /* T9 message status */
 #define MXT_T9_DETECT	BIT(7)
@@ -40,6 +44,7 @@ struct rapuyama_mxt {
 	u8 t5_size, t9_min_id, t9_max_id;
 	u16 xmax, ymax;
 	unsigned int fast;	/* polls left at MXT_POLL_MS */
+	struct delayed_work recheck;
 };
 
 /* the chip takes a little endian 16-bit register address first */
@@ -98,14 +103,15 @@ static void mxt_t9(struct rapuyama_mxt *ts, const u8 *m)
 	}
 }
 
-static void rapuyama_mxt_poll(struct input_dev *input)
+/* returns true if a touch was reported */
+static bool rapuyama_mxt_drain(struct rapuyama_mxt *ts, unsigned int max)
 {
-	struct rapuyama_mxt *ts = input_get_drvdata(input);
+	struct input_dev *input = ts->input;
 	u8 m[MXT_MAX_MSG];
 	bool any = false;
-	int i;
+	unsigned int i;
 
-	for (i = 0; i < MXT_DRAIN; i++) {
+	for (i = 0; i < max; i++) {
 		if (mxt_read(ts->client, ts->t5_addr, m, ts->t5_size))
 			break;
 		if (m[0] == 0xff)
@@ -120,12 +126,42 @@ static void rapuyama_mxt_poll(struct input_dev *input)
 	if (any) {
 		input_mt_sync_frame(input);
 		input_sync(input);
+	}
+	return any;
+}
+
+static void rapuyama_mxt_poll(struct input_dev *input)
+{
+	struct rapuyama_mxt *ts = input_get_drvdata(input);
+
+	if (rapuyama_mxt_drain(ts, MXT_DRAIN)) {
 		ts->fast = MXT_FAST_POLLS;
 	} else if (ts->fast) {
 		ts->fast--;
 	}
 	/* each poll is an i2c read + an irq per byte: slow down when idle */
 	input_set_poll_interval(input, ts->fast ? MXT_POLL_MS : MXT_IDLE_MS);
+}
+
+/* read until the queue is empty, so CHG goes high and the next edge comes */
+static irqreturn_t rapuyama_mxt_irq(int irq, void *data)
+{
+	struct rapuyama_mxt *ts = data;
+
+	rapuyama_mxt_drain(ts, 4 * MXT_DRAIN);
+	mod_delayed_work(system_wq, &ts->recheck,
+			 msecs_to_jiffies(MXT_RECHECK_MS));
+	return IRQ_HANDLED;
+}
+
+static void rapuyama_mxt_recheck(struct work_struct *work)
+{
+	struct rapuyama_mxt *ts = container_of(to_delayed_work(work),
+					       struct rapuyama_mxt, recheck);
+
+	disable_irq(ts->client->irq);
+	rapuyama_mxt_drain(ts, 4 * MXT_DRAIN);
+	enable_irq(ts->client->irq);
 }
 
 /* walk the object table, note T5 / T7 / T9 and the T9 report ids */
@@ -232,11 +268,30 @@ static int rapuyama_mxt_probe(struct i2c_client *client)
 	if (ret)
 		return ret;
 	input_set_drvdata(input, ts);
-	ret = input_setup_polling(input, rapuyama_mxt_poll);
+	if (client->irq <= 0) {
+		ret = input_setup_polling(input, rapuyama_mxt_poll);
+		if (ret)
+			return ret;
+		input_set_poll_interval(input, MXT_POLL_MS);
+		return input_register_device(input);
+	}
+
+	ret = input_register_device(input);
 	if (ret)
 		return ret;
-	input_set_poll_interval(input, MXT_POLL_MS);
-	return input_register_device(input);
+	ret = devm_delayed_work_autocancel(dev, &ts->recheck,
+					   rapuyama_mxt_recheck);
+	if (ret)
+		return ret;
+	ret = devm_request_threaded_irq(dev, client->irq, NULL,
+					rapuyama_mxt_irq, IRQF_ONESHOT,
+					"rapuyama-mxt", ts);
+	if (ret)
+		return dev_err_probe(dev, ret, "irq %d\n", client->irq);
+	/* CHG may already be low with messages queued since Symbian */
+	mod_delayed_work(system_wq, &ts->recheck, 0);
+	dev_info(dev, "irq %d\n", client->irq);
+	return 0;
 }
 
 static const struct of_device_id rapuyama_mxt_of_match[] = {
@@ -254,5 +309,5 @@ static struct i2c_driver rapuyama_mxt_driver = {
 };
 module_i2c_driver(rapuyama_mxt_driver);
 
-MODULE_DESCRIPTION("Nokia E6 (RapuYama) maXTouch touchscreen, polled");
+MODULE_DESCRIPTION("Nokia E6 (RapuYama) maXTouch touchscreen");
 MODULE_LICENSE("GPL");

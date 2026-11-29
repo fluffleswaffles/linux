@@ -204,6 +204,10 @@ static bool dma_prime;
 module_param(dma_prime, bool, 0444);
 MODULE_PARM_DESC(dma_prime, "experimental bounded gfx startup pulse without reading the running counter");
 
+static bool camera_probe;
+module_param(camera_probe, bool, 0444);
+MODULE_PARM_DESC(camera_probe, "after bring-up, ask CTRL for the candidate camera services and log the answers");
+
 static bool khrn_probe;
 module_param(khrn_probe, bool, 0444);
 MODULE_PARM_DESC(khrn_probe, "after bring-up, try to open the VC khronos services (KHRN/KHHN/KHAN) and log the answer");
@@ -223,6 +227,10 @@ MODULE_PARM_DESC(rgb565, "push 16 bit RGB565 frames (half the bytes on the slow 
 static bool partial;
 module_param(partial, bool, 0644);
 MODULE_PARM_DESC(partial, "push only the changed rows, BROKEN on the phone (the VC ignores the write rects)");
+
+static bool panel_sleep = true;
+module_param(panel_sleep, bool, 0644);
+MODULE_PARM_DESC(panel_sleep, "display off + sleep in (DCS 0x28, 0x10) while the backlight is 0");
 
 static unsigned int debug = 1;
 module_param(debug, uint, 0644);
@@ -356,6 +364,7 @@ struct vc {
 	/* backlight class: the thread sends DCS 0x51 when bl_pending is set */
 	struct backlight_device *bl;
 	bool bl_pending;
+	bool panel_asleep;
 	wait_queue_head_t wq;
 
 	/* /dev/vc-khrn: one request at a time, served by the thread */
@@ -1750,6 +1759,41 @@ static int vc_panel_op8(struct vc *vc)
 	return dspc_batch(vc, on, ARRAY_SIZE(on));
 }
 
+/* standard DCS, sleep out needs 120 ms before display on (as the cold path) */
+static int vc_panel_light(struct vc *vc, u8 level)
+{
+	const struct dcs off[] = {
+		{ 0x51, 1, { 0 } },
+		{ 0x28, 0 },
+		{ 0x10, 0 },
+	};
+	const struct dcs wake[] = { { 0x11, 0 } };
+	const struct dcs on[] = {
+		{ 0x29, 0 },
+		{ 0x51, 1, { level } },
+	};
+	const struct dcs bl[] = { { 0x51, 1, { level } } };
+	int ret;
+
+	if (!level && panel_sleep && !vc->panel_asleep) {
+		ret = dspc_batch(vc, off, ARRAY_SIZE(off));
+		if (!ret)
+			vc->panel_asleep = true;
+		return ret;
+	}
+	if (level && vc->panel_asleep) {
+		ret = dspc_batch(vc, wake, ARRAY_SIZE(wake));
+		if (ret)
+			return ret;
+		vchi_pump(vc, 120, NULL);
+		ret = dspc_batch(vc, on, ARRAY_SIZE(on));
+		if (!ret)
+			vc->panel_asleep = false;
+		return ret;
+	}
+	return dspc_batch(vc, bl, ARRAY_SIZE(bl));
+}
+
 static int vc_panel_warm(struct vc *vc)
 {
 	const struct dcs bl[] = {
@@ -2430,6 +2474,27 @@ out_ctx:
 	dev_info(vc->dev, "khrn draw: cleaned up\n");
 }
 
+static void vc_camera_probe(struct vc *vc)
+{
+	static const u32 fcc[] = {
+		FOURCC('R', 'C', 'A', 'M'), FOURCC('M', 'A', 'C', 'R'),
+		FOURCC('V', 'C', 'A', 'M'), FOURCC('C', 'A', 'M', 'R'),
+		FOURCC('C', 'A', 'M', 'E'), FOURCC('C', 'A', 'M', 'H'),
+	};
+	static const u32 flags[] = { 0x10, 0x1c };
+	unsigned int i, j;
+	int ret;
+
+	for (i = 0; i < ARRAY_SIZE(fcc); i++)
+		for (j = 0; j < ARRAY_SIZE(flags); j++) {
+			vc->svc_reply_flags = 0;
+			ret = vchi_open_flags(vc, fcc[i], flags[j]);
+			dev_info(vc->dev, "camera probe: %4.4s flags %#x -> %d, reply %4.4s flags %#x\n",
+				 (char *)&fcc[i], flags[j], ret,
+				 (char *)&vc->svc_reply_fourcc, vc->svc_reply_flags);
+		}
+}
+
 static void vc_khrn_probe(struct vc *vc)
 {
 	static const u32 fcc[] = { FCC_KHRN, FCC_KHHN, FCC_KHAN };
@@ -2515,6 +2580,8 @@ static int vc_thread(void *arg)
 	dev_info(vc->dev, "display up, %ux%u\n", VC_W, VC_H);
 	if (khrn_probe)
 		vc_khrn_probe(vc);
+	if (camera_probe)
+		vc_camera_probe(vc);
 	vc->dma_ok = vc->gfx_ok;
 	vc->st_next = jiffies + 10 * HZ;
 	if (test_pattern)
@@ -2530,19 +2597,15 @@ static int vc_thread(void *arg)
 						 READ_ONCE(vc->bl_pending) ||
 						 READ_ONCE(vc->kreq) ||
 						 kthread_should_stop(),
-						 msecs_to_jiffies(50));
+						 msecs_to_jiffies(vc->panel_asleep ? 1000 : 50));
 		/* keep the VC's messages (and our rx credits) moving */
 		vchi_pump(vc, 0, NULL);
 		vchi_return_credits(vc);
 		if (READ_ONCE(vc->kreq))
 			vc_khrn_serve(vc);
 		if (READ_ONCE(vc->bl_pending)) {
-			struct dcs bl[] = {
-				{ 0x51, 1, { backlight_get_brightness(vc->bl) } },
-			};
-
 			WRITE_ONCE(vc->bl_pending, false);
-			ret = dspc_batch(vc, bl, ARRAY_SIZE(bl));
+			ret = vc_panel_light(vc, backlight_get_brightness(vc->bl));
 			if (ret)
 				dev_err_ratelimited(vc->dev,
 						    "brightness: %d\n", ret);

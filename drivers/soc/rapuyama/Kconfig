@@ -16,6 +16,15 @@ config SOC_RAPUYAMA_VIDEOCORE
 
 	  If unsure, say N.
 
+config SOC_RAPUYAMA_VC_CAMERA
+	tristate "Nokia E6 cameras through the VideoCore"
+	depends on SOC_RAPUYAMA_VIDEOCORE
+	help
+	  /dev/vc-camera: the rear and front cameras on the BCM2727 VideoCore,
+	  with the viewfinder shown as a display element.
+
+	  If unsure, say N.
+
 config SOC_RAPUYAMA_MDI
 	tristate "Nokia E6 MCU to DSP MDI descriptor transport"
 	depends on ARCH_RAPUYAMA && OF

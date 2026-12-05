@@ -30,6 +30,7 @@
 #include <linux/backlight.h>
 #include <linux/clk.h>
 #include <linux/completion.h>
+#include <linux/ctype.h>
 #include <linux/interrupt.h>
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
@@ -48,6 +49,9 @@
 #include <linux/unaligned.h>
 #include <linux/vmalloc.h>
 #include <linux/wait.h>
+
+#include "videocore.h"
+#include "vc-late.h"
 
 /* host bus block (phys 0x20025800) */
 #define VC_CTRL	0x10
@@ -68,6 +72,7 @@
 
 /* status word, see vc_status() */
 #define VC_ST_DATA BIT(29)
+#define VC_ST_BULK BIT(27)
 #define VC_ST_LEN GENMASK(23, 0)
 
 /* cycle timings for 597.33 MHz, FUN_8032fa3c: boot ROM pair, normal pair */
@@ -89,6 +94,10 @@
 #define FCC_UPDH FOURCC('U', 'P', 'D', 'H')
 #define FCC_DSPC FOURCC('D', 'S', 'P', 'C')
 #define FCC_BFMX FOURCC('B', 'F', 'M', 'X')
+#define FCC_FSYS FOURCC('F', 'S', 'Y', 'S')
+#define FCC_FCON FOURCC('F', 'C', 'O', 'N')
+#define FCC_RCAM FOURCC('R', 'C', 'A', 'M')
+#define FCC_STIO FOURCC('S', 'T', 'I', 'O')
 /* khronos (EGL/GLES/OpenVG) services, registered by vc-main next to DSPC
  * and DISP (stored as NRHK/NHHK/NAHK), the same names as the open
  * raspberry pi khrn client (raspberrypi/userland interface/khronos) */
@@ -208,6 +217,18 @@ static bool camera_probe;
 module_param(camera_probe, bool, 0444);
 MODULE_PARM_DESC(camera_probe, "after bring-up, ask CTRL for the candidate camera services and log the answers");
 
+static bool fsys;
+module_param(fsys, bool, 0644);
+MODULE_PARM_DESC(fsys, "serve the VC's file requests (FSYS) from the firmware files vc/fs/<path>, the camera needs them");
+
+static unsigned int fsys_credits = 1;
+module_param(fsys_credits, uint, 0644);
+MODULE_PARM_DESC(fsys_credits, "VCHI tx credits kept for FSYS answers (the VC may wait for a file before it returns any); 0 off");
+
+static unsigned int bulk_rx_chan = 1;
+module_param(bulk_rx_chan, uint, 0644);
+MODULE_PARM_DESC(bulk_rx_chan, "bulk receive transport: 1 host bus (Messi), 2..5 CCP 0..3 (Symbian's for STIO, no CCP receiver here)");
+
 static bool khrn_probe;
 module_param(khrn_probe, bool, 0444);
 MODULE_PARM_DESC(khrn_probe, "after bring-up, try to open the VC khronos services (KHRN/KHHN/KHAN) and log the answer");
@@ -269,6 +290,21 @@ struct vc_boot_packet {
 	u8 data[0x1100];
 };
 
+#define VC_FSYS_MSG 0x100
+#define VC_FSYS_QUEUE 64
+#define VC_FSYS_FILES 16
+#define VC_BULX_QUEUE 16
+#define VC_BULX_AGE (5 * HZ)
+#define VC_BULK_STALE_MAX (4 << 20)
+#define VC_LATE_WINDOW (2 * HZ)
+#define VC_BULX_MAX (VCHI_MAX_MSG + 0x20)
+
+struct vc_fsys_rd {
+	u32 len;
+	unsigned int n;
+	u32 piece[16], off[16];
+};
+
 struct vc {
 	struct device *dev;
 	void __iomem *bus;
@@ -314,14 +350,14 @@ struct vc {
 	bool host_connected;
 	u32 pending_query[8];
 	unsigned int npending;
-	u32 svc_reply_fourcc, svc_reply_flags;
+	u32 svc_reply_fourcc, svc_reply_flags, svc_want;
 	bool svc_reply_seen;
 	u32 disp_reply;
 	bool disp_reply_seen;
 	u32 updates[16], update_wait;
 	unsigned int nupdates;
 	bool update_seen;
-	int update_error;
+	int update_error;	/* kept for out-of-tree module layouts, no longer set */
 	u8 bufm_reply[0x40];
 	/* khronos replies (khrn probe) */
 	u8 khrn_rx[0x200];
@@ -372,6 +408,39 @@ struct vc {
 	struct mutex khrn_lock;
 	struct vc_khrn_req *kreq;
 	bool khrn_open;
+
+	/* at the end, so the layouts out-of-tree modules use stay put */
+	bool fsys_up;
+	struct {
+		u32 len;
+		u8 msg[VC_FSYS_MSG];
+	} fsys_q[VC_FSYS_QUEUE];
+	unsigned int fsys_head, fsys_tail;
+	const struct firmware *fsys_file[VC_FSYS_FILES];
+	u32 fsys_pos[VC_FSYS_FILES];
+	unsigned int fsys_nopen;
+	char fsys_name[VC_FSYS_MSG];
+	struct vc_fsys_rd fsys_rd[VC_FSYS_FILES];
+
+	spinlock_t client_lock;
+	void (*client_fn)(void *ctx, u32 fourcc, const u8 *msg, u32 len);
+	void *client_ctx;
+
+	u8 *brx;
+	u32 brx_fourcc, brx_size, brx_rx, brx_head, brx_got, brx_dropped;
+	u32 brx_id, brx_last_st;
+	bool brx_hdr;
+
+	struct vc_late disp_late, khrn_late, bufm_late;
+	unsigned long rx_last;
+	int tx_credits_max;
+	bool fsys_serving, fsys_nested;
+	struct {
+		u32 len;
+		unsigned long at;
+		u8 msg[VC_BULX_MAX];
+	} bulx_q[VC_BULX_QUEUE];
+	unsigned int bulx_head, bulx_tail, bulx_lost;
 };
 
 static inline u32 vc_rd(struct vc *vc, u32 off)
@@ -792,7 +861,7 @@ static int vc_rx(struct vc *vc, u8 *buf, u32 max, u32 *len,
 {
 	unsigned long end = jiffies + msecs_to_jiffies(timeout_ms);
 	u32 st, got = 0, v, n, c, i;
-	bool first = true;
+	bool first = true, bulk = false;
 	unsigned int spins = 0;
 	int ret;
 
@@ -813,6 +882,10 @@ static int vc_rx(struct vc *vc, u8 *buf, u32 max, u32 *len,
 			ret = vc_status(vc, &st);
 			if (ret)
 				return ret;
+			if (vc->brx && st != vc->brx_last_st) {
+				dev_dbg(vc->dev, "bulk rx: status %08x\n", st);
+				vc->brx_last_st = st;
+			}
 			if (st & VC_ST_DATA)
 				break;
 			/* timeout 0 = one look (the thread loop polls) */
@@ -828,6 +901,20 @@ static int vc_rx(struct vc *vc, u8 *buf, u32 max, u32 *len,
 		}
 		n = (st & VC_ST_LEN) + 1;
 		c = min(n, 0x800u);
+		if (first && vc->brx)
+			dev_dbg(vc->dev, "bulk rx: transfer, status %08x, %u bytes\n",
+				 st, n);
+		if (first && (st & VC_ST_BULK)) {
+			bulk = true;
+			if (vc->brx && vc->brx_head + vc->brx_got + n <= vc->brx_size) {
+				buf = vc->brx + vc->brx_head + vc->brx_got;
+				max = n;
+			} else {
+				buf = NULL;
+				max = n;
+				vc->brx_dropped += n;
+			}
+		}
 		if (vc->boot_trace) {
 			u32 slot = vc->boot_chunk_count++;
 
@@ -843,6 +930,8 @@ static int vc_rx(struct vc *vc, u8 *buf, u32 max, u32 *len,
 			ret = vc_rd16(vc, &v);
 			if (ret)
 				return ret;
+			if (!buf)
+				continue;
 			buf[got + i] = v;
 			if (i + 1 < c)
 				buf[got + i + 1] = v >> 8;
@@ -858,6 +947,11 @@ static int vc_rx(struct vc *vc, u8 *buf, u32 max, u32 *len,
 	}
 	vc_status(vc, &st);
 	vc_status(vc, &st);
+	if (bulk) {
+		if (buf)
+			vc->brx_got += got;
+		return -EAGAIN;
+	}
 	*len = got;
 	return 0;
 }
@@ -1084,14 +1178,19 @@ static int vchi_slot_send(struct vc *vc)
 	u8 *h;
 	int ret;
 
+	/* FSYS answers keep a credit reserve: serving FSYS here would overwrite the slot being sent */
+	int floor = vc->fsys_serving || vc->tx_credits_max < 4 ? 0 :
+		    min_t(int, READ_ONCE(fsys_credits), vc->tx_credits_max / 4);
+
 	if (vc->transport_error)
 		return vc->transport_error;
-	while (vc->tx_credits <= 0) {
+	while (vc->tx_credits <= floor) {
 		ret = vchi_pump(vc, 1000, NULL);
 		if (ret)
 			return ret;
-		if (vc->tx_credits <= 0) {
-			dev_warn_ratelimited(vc->dev, "no VCHI tx credits\n");
+		if (vc->tx_credits <= floor) {
+			dev_warn_ratelimited(vc->dev, "no VCHI tx credits (%d, %d kept for FSYS)\n",
+					     vc->tx_credits, floor);
 			return -EBUSY;
 		}
 	}
@@ -1156,6 +1255,7 @@ static void vchi_ctrl_msg(struct vc *vc, const u8 *pl, u32 size)
 		if (size >= 16) {
 			vc->vc_connected = true;
 			vc->tx_credits = get_unaligned_le32(pl + 12);
+			vc->tx_credits_max = vc->tx_credits;
 		}
 		break;
 	case CTRL_QUERY:
@@ -1189,7 +1289,10 @@ static void vchi_ctrl_msg(struct vc *vc, const u8 *pl, u32 size)
 		if (size >= 12) {
 			vc->svc_reply_fourcc = get_unaligned_le32(pl + 4);
 			vc->svc_reply_flags = get_unaligned_le32(pl + 8);
-			vc->svc_reply_seen = true;
+			vc->svc_reply_seen = vc->svc_reply_fourcc == vc->svc_want;
+			if (!vc->svc_reply_seen)
+				dev_warn(vc->dev, "service reply for %4.4s while opening %4.4s dropped\n",
+					 (char *)&vc->svc_reply_fourcc, (char *)&vc->svc_want);
 		}
 		break;
 	}
@@ -1201,7 +1304,7 @@ static void vc_update_done(struct vc *vc, u32 update)
 {
 	unsigned int i;
 
-	if (!update || vc->update_error)
+	if (!update)
 		return;
 	if (update == vc->update_wait) {
 		vc->update_seen = true;
@@ -1211,11 +1314,91 @@ static void vc_update_done(struct vc *vc, u32 update)
 		if (vc->updates[i] == update)
 			return;
 	if (vc->nupdates == ARRAY_SIZE(vc->updates)) {
-		vc->update_error = -ENOSPC;
-		vc->update_seen = true;
-		return;
+		/* a completion nobody waits for is the oldest: drop it, not the display */
+		memmove(&vc->updates[0], &vc->updates[1],
+			sizeof(vc->updates[0]) * (ARRAY_SIZE(vc->updates) - 1));
+		vc->nupdates--;
+		dev_warn_ratelimited(vc->dev, "update queue full, dropped the oldest\n");
 	}
 	vc->updates[vc->nupdates++] = update;
+}
+
+/* called while a slot is parsed: only queue, vc_fsys_serve answers */
+static void vc_fsys_queue(struct vc *vc, const u8 *pl, u32 size)
+{
+	unsigned int i = vc->fsys_head % VC_FSYS_QUEUE;
+
+	if (vc->fsys_head - vc->fsys_tail >= VC_FSYS_QUEUE) {
+		dev_err_ratelimited(vc->dev, "fsys: request queue full\n");
+		return;
+	}
+	vc->fsys_q[i].len = min_t(u32, size, VC_FSYS_MSG);
+	memcpy(vc->fsys_q[i].msg, pl, vc->fsys_q[i].len);
+	vc->fsys_head++;
+}
+
+/* below 0x800 bytes a BULX is all inline and often comes before its receive is posted */
+static void vchi_bulx_trim(struct vc *vc)
+{
+	while (vc->bulx_tail != vc->bulx_head) {
+		unsigned int i = vc->bulx_tail % VC_BULX_QUEUE;
+
+		if (vc->bulx_q[i].len && time_before(jiffies, vc->bulx_q[i].at + VC_BULX_AGE))
+			break;
+		if (vc->bulx_q[i].len) {
+			vc->bulx_lost++;
+			dev_warn(vc->dev, "bulk rx: early BULX %4.4s %u never asked for, dropped\n",
+				 (char *)vc->bulx_q[i].msg,
+				 get_unaligned_le32(vc->bulx_q[i].msg + 4));
+		}
+		vc->bulx_tail++;
+	}
+}
+
+static void vchi_bulx_rx(struct vc *vc, const u8 *pl, u32 size)
+{
+	u32 total, rx, head, tail, i;
+
+	if (size < 0x1c)
+		return;
+	dev_dbg(vc->dev, "bulk rx: BULX %*ph\n", min_t(u32, size, 40), pl);
+	total = get_unaligned_le32(pl + 4);
+	rx = get_unaligned_le32(pl + 16);
+	head = get_unaligned_le16(pl + 24);
+	tail = get_unaligned_le16(pl + 26);
+	if (!vc->brx || vc->brx_hdr || get_unaligned_le32(pl) != vc->brx_fourcc ||
+	    total != vc->brx_size) {
+		if (rx || total >= VCHI_MAX_MSG || size > VC_BULX_MAX) {
+			dev_warn_ratelimited(vc->dev, "bulk rx: BULX %4.4s %u nobody asked for\n",
+					     (char *)pl, total);
+			return;
+		}
+		vchi_bulx_trim(vc);
+		if (vc->bulx_head - vc->bulx_tail >= VC_BULX_QUEUE) {
+			vc->bulx_lost++;
+			dev_err_ratelimited(vc->dev, "bulk rx: early BULX queue full, %u lost\n",
+					    vc->bulx_lost);
+			return;
+		}
+		i = vc->bulx_head++ % VC_BULX_QUEUE;
+		memcpy(vc->bulx_q[i].msg, pl, size);
+		vc->bulx_q[i].len = size;
+		vc->bulx_q[i].at = jiffies;
+		return;
+	}
+	if (head + rx + tail != total || 0x1c + head + tail > size) {
+		dev_warn_ratelimited(vc->dev, "bulk rx: bad BULX %u = %u + %u + %u, posted %u\n",
+				     total, head, rx, tail, vc->brx_size);
+		return;
+	}
+	if (head && vc->brx_got && !vc->brx_head)
+		memmove(vc->brx + head, vc->brx, vc->brx_got);
+	memcpy(vc->brx, pl + 0x1c, head);
+	memcpy(vc->brx + total - tail, pl + 0x1c + head, tail);
+	vc->brx_head = head;
+	vc->brx_rx = rx;
+	vc->brx_size = total;
+	vc->brx_hdr = true;
 }
 
 static void vchi_handle_slot(struct vc *vc, u32 n)
@@ -1239,18 +1422,36 @@ static void vchi_handle_slot(struct vc *vc, u32 n)
 				vchi_log(vc, "rx", fcc, pl, size);
 			if (fcc == FCC_CTRL && size >= 4) {
 				vchi_ctrl_msg(vc, pl, size);
+			} else if (fcc == FCC_DISP && size == 4 &&
+				   vc_late_take(&vc->disp_late, jiffies)) {
+				dev_warn(vc->dev, "DISP: late reply dropped\n");
 			} else if (fcc == FCC_DISP && size == 4) {
 				vc->disp_reply = get_unaligned_le32(pl);
 				vc->disp_reply_seen = true;
 			} else if (fcc == FCC_UPDH && size >= 4) {
 				vc_update_done(vc, get_unaligned_le32(pl));
+			} else if (fcc == FCC_BFMX &&
+				   vc_late_take(&vc->bufm_late, jiffies)) {
+				dev_warn(vc->dev, "BFMX: late reply dropped\n");
 			} else if (fcc == FCC_BFMX) {
 				memset(vc->bufm_reply, 0, sizeof(vc->bufm_reply));
 				memcpy(vc->bufm_reply, pl,
 				       min_t(u32, size, sizeof(vc->bufm_reply)));
 				vc->bufm_reply_seen = true;
+			} else if (fcc == FCC_FSYS && size >= 4) {
+				vc_fsys_queue(vc, pl, size);
+			} else if (fcc == FCC_RCAM || fcc == FCC_STIO) {
+				spin_lock(&vc->client_lock);
+				if (vc->client_fn)
+					vc->client_fn(vc->client_ctx, fcc, pl, size);
+				spin_unlock(&vc->client_lock);
+			} else if (fcc == FCC_BULX) {
+				vchi_bulx_rx(vc, pl, size);
 			} else if (fcc == FCC_KHAN) {
 				/* you people are insane and i hate you */
+			} else if ((fcc == FCC_KHRN || fcc == FCC_KHHN) &&
+				   vc_late_take(&vc->khrn_late, jiffies)) {
+				dev_warn(vc->dev, "KHRN: late reply dropped\n");
 			} else if (fcc == FCC_KHRN || fcc == FCC_KHHN) {
 				vc->khrn_rx_len = min_t(u32, size,
 							sizeof(vc->khrn_rx));
@@ -1283,6 +1484,8 @@ static void vchi_answer_queries(struct vc *vc)
  * read and handle slots until *cond or the timeout. Nothing is sent while a
  * slot is being parsed: sending may have to read (credits) into vc->rx.
  */
+static void vc_fsys_poll(struct vc *vc, bool nested);
+
 static int vchi_pump(struct vc *vc, unsigned int timeout_ms, bool *cond)
 {
 	unsigned long end = jiffies + msecs_to_jiffies(timeout_ms);
@@ -1293,6 +1496,7 @@ static int vchi_pump(struct vc *vc, unsigned int timeout_ms, bool *cond)
 		/* timeout 0 (the thread loop): drain what is there and go */
 		ret = vc_rx(vc, vc->rx, sizeof(vc->rx), &n, timeout_ms ? 20 : 0);
 		if (!ret) {
+			vc->rx_last = jiffies;
 			vchi_handle_slot(vc, n);
 			vchi_answer_queries(vc);
 			if (!timeout_ms)
@@ -1300,6 +1504,9 @@ static int vchi_pump(struct vc *vc, unsigned int timeout_ms, bool *cond)
 		} else if (ret != -EAGAIN) {
 			return ret;
 		}
+		/* the VC's answer may wait for a camera file it asked for */
+		if (cond)
+			vc_fsys_poll(vc, true);
 		if (!timeout_ms || time_after(jiffies, end))
 			return cond ? -ETIMEDOUT : 0;
 	}
@@ -1314,8 +1521,6 @@ static int vc_update_wait(struct vc *vc, u32 update)
 
 	if (!update)
 		return -EINVAL;
-	if (vc->update_error)
-		return vc->update_error;
 	for (i = 0; i < vc->nupdates; i++) {
 		if (vc->updates[i] != update)
 			continue;
@@ -1326,11 +1531,9 @@ static int vc_update_wait(struct vc *vc, u32 update)
 	vc->update_seen = false;
 	ret = vchi_pump(vc, 2000, &vc->update_seen);
 	vc->update_wait = 0;
-	if (ret) {
-		vc->update_error = ret;
-		return ret;
-	}
-	return vc->update_error;
+	if (ret)
+		dev_warn_ratelimited(vc->dev, "update %#x: %d\n", update, ret);
+	return ret;
 }
 
 /* hand rx slots back when the VC keeps talking and we don't */
@@ -1369,6 +1572,7 @@ static int vchi_open_flags(struct vc *vc, u32 fourcc, u32 flags)
 	u32 req[3] = { CTRL_QUERY, fourcc, flags };
 	int ret;
 
+	vc->svc_want = fourcc;
 	vc->svc_reply_seen = false;
 	ret = vchi_send(vc, FCC_CTRL, req, sizeof(req));
 	if (!ret)
@@ -1412,12 +1616,38 @@ static struct vc_bulk_req *vchi_find_bulk_req(struct vc *vc, u32 fourcc)
  * goes on bulk channel 1 in pieces of 0x18000: channel word
  * (flags | 1) & 7 = 1, the last piece 3 (flag 2), each ended with word 0
  */
+static int vchi_bulk_answer(struct vc *vc, u32 fourcc, struct vc_bulk_req *req,
+			    const u8 *data, u32 size);
+
+/* a timed-out upload's late request: the VC blocks every later bulk until it has its bytes, so zeros */
+static int vchi_bulk_stale(struct vc *vc, u32 fourcc, struct vc_bulk_req *req)
+{
+	u8 *zero;
+	int ret;
+
+	/* nothing we upload is bigger: a request beyond it is garbage */
+	if (req->size > VC_BULK_STALE_MAX) {
+		dev_err(vc->dev, "bulk %4.4s: late request for %u bytes refused\n",
+			(char *)&fourcc, req->size);
+		return -EINVAL;
+	}
+	dev_warn(vc->dev, "bulk %4.4s: late request for %u bytes, sent zeros\n",
+		 (char *)&fourcc, req->size);
+	zero = vzalloc(req->size);
+	if (!zero)
+		return -ENOMEM;
+	ret = vchi_bulk_answer(vc, fourcc, req, zero, req->size);
+	vfree(zero);
+	return ret;
+}
+
 static int vchi_bulk_tx(struct vc *vc, u32 fourcc, const u8 *data, u32 size)
 {
-	struct vc_bulk_req *req;
-	unsigned long end = jiffies + msecs_to_jiffies(2000);
+	struct vc_bulk_req *req, got;
+	u32 n;
+	/* 2 s was too short while the camera starts (VC busy) */
+	unsigned long end = jiffies + msecs_to_jiffies(5000);
 	u8 *msg = vc->bulk_msg;
-	u32 rx_size, tail, n, done, piece;
 	int ret;
 
 	if (vc->transport_error)
@@ -1434,8 +1664,20 @@ static int vchi_bulk_tx(struct vc *vc, u32 fourcc, const u8 *data, u32 size)
 		return vchi_send(vc, FCC_BULX, msg, n);
 	}
 
-	while (!(req = vchi_find_bulk_req(vc, fourcc))) {
+	for (;;) {
 		u32 received;
+
+		req = vchi_find_bulk_req(vc, fourcc);
+		if (req) {
+			got = *req;
+			req->valid = false;
+			if (got.size == size)
+				break;
+			ret = vchi_bulk_stale(vc, fourcc, &got);
+			if (ret)
+				return ret;
+			continue;
+		}
 
 		/* Stop as soon as the request arrives. pump(20, NULL) always
 		 * drains until its deadline, adding a polling window per upload.
@@ -1447,12 +1689,22 @@ static int vchi_bulk_tx(struct vc *vc, u32 fourcc, const u8 *data, u32 size)
 		} else if (ret != -EAGAIN) {
 			return ret;
 		}
+		vc_fsys_poll(vc, true);
 		if (time_after(jiffies, end)) {
 			dev_err(vc->dev, "no bulk request from the VC\n");
 			return -ETIMEDOUT;
 		}
 	}
-	req->valid = false;
+	return vchi_bulk_answer(vc, fourcc, &got, data, size);
+}
+
+static int vchi_bulk_answer(struct vc *vc, u32 fourcc, struct vc_bulk_req *req,
+			    const u8 *data, u32 size)
+{
+	u8 *msg = vc->bulk_msg;
+	u32 rx_size, tail, n, done, piece;
+	int ret;
+
 	if (debug > 1 || (debug && vc->frames < 2))
 		dev_info(vc->dev, "bulk %u bytes, VC asked %u (rx %u, off %u)\n",
 			 size, req->size, req->rx_size, req->offset);
@@ -1510,6 +1762,342 @@ static int vchi_bulk_tx(struct vc *vc, u32 fourcc, const u8 *data, u32 size)
 			return ret;
 	}
 	return 0;
+}
+
+/* from 0x800 bytes a CTRL request picks the transport: 0 inline, 1 host bus (Messi), 2..5 CCP 0..3 */
+static int vchi_bulk_rx(struct vc *vc, u32 fourcc, const void *msg, u32 len,
+			u8 *buf, u32 size)
+{
+	static const u32 probe_chan[] = { 1, 2, 4, 5, 3, 6 };
+	u32 req[7] = { CTRL_BULK_REQ, fourcc, size, 0, 0, size & ~31u, 0 };
+	unsigned long end = jiffies + msecs_to_jiffies(3000), probe_at = jiffies;
+	unsigned int probe = 0, q;
+	bool probe_at_set = false;
+	u32 n;
+	int ret;
+
+	if (vc->transport_error)
+		return vc->transport_error;
+	vc->brx_id = size >= VCHI_MAX_MSG ? clamp(READ_ONCE(bulk_rx_chan), 1u, 5u) : 0;
+	req[3] = vc->brx_id;
+	vc->brx = buf;
+	vc->brx_fourcc = fourcc;
+	vc->brx_size = size;
+	vc->brx_rx = size & ~31u;
+	vc->brx_head = 0;
+	vc->brx_got = 0;
+	vc->brx_dropped = 0;
+	vc->brx_hdr = false;
+	ret = len ? vchi_send(vc, fourcc, msg, len) : 0;
+	if (!ret && vc->brx_id)
+		ret = vchi_send(vc, FCC_CTRL, req, sizeof(req));
+	for (q = vc->bulx_tail; !ret && !vc->brx_id && !vc->brx_hdr && q != vc->bulx_head; q++) {
+		unsigned int i = q % VC_BULX_QUEUE;
+		const u8 *b = vc->bulx_q[i].msg;
+
+		if (!vc->bulx_q[i].len || get_unaligned_le32(b) != fourcc ||
+		    get_unaligned_le32(b + 4) != size)
+			continue;
+		vchi_bulx_rx(vc, b, vc->bulx_q[i].len);
+		vc->bulx_q[i].len = 0;
+	}
+	vchi_bulx_trim(vc);
+	vc->brx_last_st = 0;
+	while (!ret && !(vc->brx_hdr && vc->brx_got >= vc->brx_rx)) {
+		/* no data 300 ms after the BULX: maybe the host picks the channel, try the others */
+		if (vc->brx_hdr && !vc->brx_got && probe < ARRAY_SIZE(probe_chan) &&
+		    time_after(jiffies, probe_at)) {
+			if (!probe_at_set) {
+				probe_at = jiffies + msecs_to_jiffies(300);
+				probe_at_set = true;
+			} else {
+				dev_info(vc->dev, "bulk rx: no data, channel word %u\n",
+					 probe_chan[probe]);
+				ret = vc_chan(vc, probe_chan[probe++]);
+				vc->rx_armed = true;
+				probe_at = jiffies + msecs_to_jiffies(300);
+				end = max(end, probe_at + msecs_to_jiffies(500));
+				if (ret)
+					break;
+			}
+		}
+		ret = vc_rx(vc, vc->rx, sizeof(vc->rx), &n, 20);
+		if (!ret) {
+			vchi_handle_slot(vc, n);
+			vchi_answer_queries(vc);
+		} else if (ret == -EAGAIN) {
+			ret = 0;
+		}
+		if (!ret && time_after(jiffies, end)) {
+			dev_err(vc->dev, "bulk rx %4.4s: %u of %u bytes, header %d, %u dropped\n",
+				(char *)&fourcc, vc->brx_got, vc->brx_rx,
+				vc->brx_hdr, vc->brx_dropped);
+			ret = -ETIMEDOUT;
+		}
+	}
+	if (!ret && vc->brx_dropped)
+		dev_warn(vc->dev, "bulk rx %4.4s: %u bytes dropped\n",
+			 (char *)&fourcc, vc->brx_dropped);
+	if (probe) {
+		dev_info(vc->dev, "bulk rx: probe ended at channel word %u, %u bytes\n",
+			 probe_chan[probe - 1], vc->brx_got);
+		vc_chan(vc, 0);
+	}
+	vc->brx = NULL;
+	return ret ? ret : vc->brx_size;
+}
+
+/* ---- file service (FSYS) ---- */
+
+/*
+ * The VC's file client: the camera's create makes the VC read ~25 files
+ * ('Z' open, 'C' seek, 'U'/'Y'/'V' read, 'A' close), each request acknowledged
+ * with FCON {0xa5, 1}. The files come from the firmware loader as vc/fs/<path>.
+ */
+#define FSYS_OPEN	'Z'
+#define FSYS_MODE	'L'
+#define FSYS_SEEK	'C'
+#define FSYS_READ	'U'
+#define FSYS_PIECE	'Y'
+#define FSYS_GO		'V'
+#define FSYS_CLOSE	'A'
+
+static int vc_fsys_reply(struct vc *vc, const u32 *w, unsigned int n)
+{
+	__le32 r[2];
+	unsigned int i;
+
+	for (i = 0; i < n; i++)
+		r[i] = cpu_to_le32(w[i]);
+	return vchi_send(vc, FCC_FSYS, r, n * 4);
+}
+
+static int vc_fsys_open(struct vc *vc, u32 mode)
+{
+	char path[VC_FSYS_MSG + 8] = "vc/fs/";
+	const char *s = vc->fsys_name;
+	char *d = path + strlen(path);
+	const struct firmware *fw;
+	u32 r[2] = { U32_MAX, 0 };
+	unsigned int h;
+	int ret;
+
+	for (; *s && d < path + sizeof(path) - 1; s++) {
+		if (*s == ':')
+			continue;
+		*d++ = *s == '\\' ? '/' : tolower(*s);
+	}
+	*d = 0;
+	if (strstr(path, "..")) {
+		dev_err(vc->dev, "fsys: refusing %s\n", vc->fsys_name);
+		return vc_fsys_reply(vc, r, 2);
+	}
+	for (h = 0; h < VC_FSYS_FILES && vc->fsys_file[h]; h++)
+		;
+	ret = h < VC_FSYS_FILES ? request_firmware_direct(&fw, path, vc->dev) : -EMFILE;
+	dev_info(vc->dev, "fsys: open %s (mode %u) -> %d, %zu bytes\n", path,
+		 mode, ret, ret ? 0 : fw->size);
+	if (!ret) {
+		vc->fsys_file[h] = fw;
+		vc->fsys_pos[h] = 0;
+		vc->fsys_nopen++;
+		r[0] = 0;
+		r[1] = h + 1;
+	}
+	return vc_fsys_reply(vc, r, 2);
+}
+
+static const struct firmware *vc_fsys_file(struct vc *vc, u32 handle)
+{
+	if (!handle || handle > VC_FSYS_FILES || !vc->fsys_file[handle - 1]) {
+		dev_err_ratelimited(vc->dev, "fsys: bad handle %#x\n", handle);
+		return NULL;
+	}
+	return vc->fsys_file[handle - 1];
+}
+
+static int vc_fsys_read(struct vc *vc, u32 handle)
+{
+	const struct firmware *fw = vc_fsys_file(vc, handle);
+	struct vc_fsys_rd *rd;
+	u32 *pos, done = 0, n;
+	unsigned int i;
+	int ret = 0;
+
+	if (!fw)
+		return vc_fsys_reply(vc, &done, 1);
+	rd = &vc->fsys_rd[handle - 1];
+	pos = &vc->fsys_pos[handle - 1];
+	for (i = 0; i < rd->n && !ret; i++) {
+		if (rd->off[i] != U32_MAX)
+			*pos = rd->off[i];
+		n = min_t(u32, rd->piece[i], fw->size - min_t(u32, *pos, fw->size));
+		if (!n)
+			break;
+		/* the gfx DMA can't read the loader's vmalloc copy, and the bus
+		 * wants whole words: stage in push like vc_khrn_serve */
+		if (vc->dma_ok && n <= VC_FB_SIZE && !vc->fsys_nested) {
+			memcpy(vc->push, fw->data + *pos, n);
+			ret = vchi_bulk_tx(vc, FCC_FSYS, vc->push, n);
+		} else {
+			ret = vchi_bulk_tx(vc, FCC_FSYS, fw->data + *pos, n);
+		}
+		*pos += n;
+		done += n;
+	}
+	if (debug > 1 || done != rd->len)
+		dev_info(vc->dev, "fsys: read %u of %u bytes in %u pieces -> %d\n",
+			 done, rd->len, rd->n, ret);
+	rd->n = 0;
+	return ret ? ret : vc_fsys_reply(vc, &done, 1);
+}
+
+static int vc_fsys_request(struct vc *vc, const u8 *m, u32 len)
+{
+	u32 w[4] = { 0 };
+	const struct firmware *fw;
+	struct vc_fsys_rd *rd;
+	unsigned int i;
+	u32 r;
+
+	for (i = 0; i < 4 && i * 4 + 4 <= len; i++)
+		w[i] = get_unaligned_le32(m + i * 4);
+	switch (w[0]) {
+	case FSYS_OPEN:
+		len = min_t(u32, len - 4, sizeof(vc->fsys_name) - 1);
+		memcpy(vc->fsys_name, m + 4, len);
+		vc->fsys_name[len] = 0;
+		return 0;
+	case FSYS_MODE:
+		return vc_fsys_open(vc, w[1]);
+	case FSYS_SEEK:
+		fw = vc_fsys_file(vc, w[1]);
+		r = 0;
+		if (fw) {
+			r = w[2];
+			if (w[3] == 1)
+				r += vc->fsys_pos[w[1] - 1];
+			else if (w[3] == 2)
+				r += fw->size;
+			vc->fsys_pos[w[1] - 1] = r;
+		}
+		return vc_fsys_reply(vc, &r, 1);
+	case FSYS_READ:
+		if (!vc_fsys_file(vc, w[1]))
+			return 0;
+		rd = &vc->fsys_rd[w[1] - 1];
+		rd->len = w[2];
+		rd->n = 0;
+		return 0;
+	case FSYS_PIECE:
+		if (!vc_fsys_file(vc, w[1]))
+			return 0;
+		rd = &vc->fsys_rd[w[1] - 1];
+		if (rd->n < ARRAY_SIZE(rd->piece)) {
+			rd->piece[rd->n] = w[2];
+			rd->off[rd->n++] = w[3];
+		} else {
+			dev_err_ratelimited(vc->dev, "fsys: too many read pieces\n");
+		}
+		return 0;
+	case FSYS_GO:
+		return vc_fsys_read(vc, w[1]);
+	case FSYS_CLOSE:
+		if (vc_fsys_file(vc, w[1])) {
+			release_firmware(vc->fsys_file[w[1] - 1]);
+			vc->fsys_file[w[1] - 1] = NULL;
+			vc->fsys_nopen--;
+		}
+		r = 0;
+		return vc_fsys_reply(vc, &r, 1);
+	}
+	dev_err_ratelimited(vc->dev, "fsys: unknown request %*ph\n",
+			    min_t(u32, len, 16), m);
+	return 0;
+}
+
+static void vc_fsys_serve(struct vc *vc)
+{
+	static const __le32 ack[2] = { cpu_to_le32(0xa5), cpu_to_le32(1) };
+	int ret = 0;
+
+	while (!ret && vc->fsys_tail != vc->fsys_head) {
+		unsigned int i = vc->fsys_tail++ % VC_FSYS_QUEUE;
+
+		ret = vchi_send(vc, FCC_FCON, ack, sizeof(ack));
+		if (!ret)
+			ret = vc_fsys_request(vc, vc->fsys_q[i].msg,
+					      vc->fsys_q[i].len);
+	}
+	if (ret)
+		dev_err_ratelimited(vc->dev, "fsys: %d\n", ret);
+}
+
+/* also nested in other waits: the waiter's data may be staged in push, so files go by PIO */
+static void vc_fsys_poll(struct vc *vc, bool nested)
+{
+	if (vc->fsys_serving || vc->fsys_tail == vc->fsys_head)
+		return;
+	vc->fsys_serving = true;
+	vc->fsys_nested = nested;
+	vc_fsys_serve(vc);
+	vc->fsys_serving = false;
+	vc->fsys_nested = false;
+}
+
+static int vc_fcon_send(struct vc *vc, u32 cmd, u32 arg)
+{
+	__le32 m[2] = { cpu_to_le32(cmd), cpu_to_le32(arg) };
+
+	return vchi_send(vc, FCC_FCON, m, sizeof(m));
+}
+
+/* the VLL table (vc/fs/vlls.tbl): the VC asks for no file before it has it */
+static int vc_fsys_hello(struct vc *vc)
+{
+	const struct firmware *fw;
+	u32 n;
+	int ret;
+
+	ret = request_firmware_direct(&fw, "vc/fs/vlls.tbl", vc->dev);
+	if (ret)
+		return ret;
+	n = fw->size / 0x40;
+	if (!n || fw->size % 0x40 || fw->size > VC_FB_SIZE) {
+		ret = -EINVAL;
+		goto out;
+	}
+	ret = vc_fcon_send(vc, 0xc7, n);
+	if (ret)
+		goto out;
+	if (vc->dma_ok) {
+		memcpy(vc->push, fw->data, fw->size);
+		ret = vchi_bulk_tx(vc, FCC_FCON, vc->push, fw->size);
+	} else {
+		ret = vchi_bulk_tx(vc, FCC_FCON, fw->data, fw->size);
+	}
+	if (!ret)
+		ret = vc_fcon_send(vc, 0xb6, 0x10000);
+	if (!ret)
+		ret = vc_fcon_send(vc, 0xa5, 16);
+	dev_info(vc->dev, "fsys: %u VLL records -> %d\n", n, ret);
+out:
+	release_firmware(fw);
+	return ret;
+}
+
+static void vc_fsys_start(struct vc *vc)
+{
+	int ret = vchi_open_flags(vc, FCC_FSYS, 0x1c);
+
+	if (!ret)
+		ret = vchi_open_flags(vc, FCC_FCON, 0x1c);
+	if (!ret)
+		ret = vc_fsys_hello(vc);
+	dev_info(vc->dev, "fsys: services %s (%d)\n", ret ? "NOT open" : "open", ret);
+	if (ret)
+		fsys = false;
+	vc->fsys_up = !ret;
 }
 
 /* ---- dispcommanddrv ---- */
@@ -1876,6 +2464,13 @@ static int vc_panel_on(struct vc *vc)
 
 /* ---- dispman (vcdispman) ---- */
 
+/* before a request with a reply: a late one for the last may still come */
+static void vc_late_settle(struct vc *vc, struct vc_late *late)
+{
+	while (vc_late_pending(late, jiffies) && !vc->transport_error)
+		vchi_pump(vc, 20, NULL);
+}
+
 static int disp_cmd(struct vc *vc, u32 cmd, const u32 *args, unsigned int n,
 		    bool sync, u32 *out)
 {
@@ -1888,11 +2483,15 @@ static int disp_cmd(struct vc *vc, u32 cmd, const u32 *args, unsigned int n,
 	w[0] = cpu_to_le32(cmd | (sync ? DISP_REPLY : 0));
 	for (i = 0; i < n; i++)
 		w[1 + i] = cpu_to_le32(args[i]);
+	if (sync)
+		vc_late_settle(vc, &vc->disp_late);
 	vc->disp_reply_seen = false;
 	ret = vchi_send(vc, FCC_DISP, w, 4 * (n + 1));
 	if (ret || !sync)
 		return ret;
-	ret = vchi_pump(vc, 3000, &vc->disp_reply_seen);
+	ret = vchi_pump(vc, 5000, &vc->disp_reply_seen);
+	if (ret == -ETIMEDOUT)
+		vc_late_owe(&vc->disp_late, jiffies, VC_LATE_WINDOW);
 	if (ret) {
 		dev_err(vc->dev, "dispman %#x: no reply\n", cmd);
 		return ret;
@@ -1915,6 +2514,16 @@ static int disp_cmd(struct vc *vc, u32 cmd, const u32 *args, unsigned int n,
  * whole frame and the band is both src and dst rect. its reply says how many
  * bytes it wants: only the band -> data from row y, more -> from row 0
  */
+/* a BFMX reply; one that does not come is owed, so it can't answer the next request */
+static int bufm_wait(struct vc *vc, unsigned int ms, unsigned long window)
+{
+	int ret = vchi_pump(vc, ms, &vc->bufm_reply_seen);
+
+	if (ret == -ETIMEDOUT)
+		vc_late_owe(&vc->bufm_late, jiffies, window);
+	return ret;
+}
+
 static int bufm_write(struct vc *vc, u32 y, u32 h)
 {
 	u32 m[15] = { BUFM_WRITE_IMAGE, vc->resource,
@@ -1937,10 +2546,11 @@ static int bufm_write(struct vc *vc, u32 y, u32 h)
 
 	for (i = 0; i < ARRAY_SIZE(m); i++)
 		w[i] = cpu_to_le32(m[i]);
+	vc_late_settle(vc, &vc->bufm_late);
 	vc->bufm_reply_seen = false;
 	ret = vchi_send(vc, FCC_BFMX, w, sizeof(w));
 	if (!ret)
-		ret = vchi_pump(vc, 2000, &vc->bufm_reply_seen);
+		ret = bufm_wait(vc, 2000, VC_LATE_WINDOW);
 	if (ret)
 		return ret;
 	/* FUN_8033b248 skips word 0 (the message type, 3) */
@@ -1975,7 +2585,7 @@ static int bufm_write(struct vc *vc, u32 y, u32 h)
 			return ret;
 	}
 	vc->bufm_reply_seen = false;
-	ret = vchi_pump(vc, 2000, &vc->bufm_reply_seen);
+	ret = bufm_wait(vc, 2000, VC_LATE_WINDOW);
 	if (ret)
 		return ret;
 	status = get_unaligned_le32(vc->bufm_reply + 4);
@@ -2525,6 +3135,14 @@ static void vc_khrn_probe(struct vc *vc)
 
 static void vc_khrn_serve(struct vc *vc);
 
+/* the rx has no interrupt: 2 ms polls while the VC talks, 20 ms after 100 ms of quiet */
+static unsigned int vc_poll_ms(struct vc *vc)
+{
+	if (vc->fsys_nopen)
+		return time_before(jiffies, vc->rx_last + msecs_to_jiffies(100)) ? 2 : 20;
+	return vc->panel_asleep ? 1000 : 50;
+}
+
 static int vc_thread(void *arg)
 {
 	static const struct dcs disp_on[] = { { 0x29, 0 } };
@@ -2597,10 +3215,13 @@ static int vc_thread(void *arg)
 						 READ_ONCE(vc->bl_pending) ||
 						 READ_ONCE(vc->kreq) ||
 						 kthread_should_stop(),
-						 msecs_to_jiffies(vc->panel_asleep ? 1000 : 50));
+						 msecs_to_jiffies(vc_poll_ms(vc)));
 		/* keep the VC's messages (and our rx credits) moving */
 		vchi_pump(vc, 0, NULL);
 		vchi_return_credits(vc);
+		if (READ_ONCE(fsys) && !vc->fsys_up)
+			vc_fsys_start(vc);
+		vc_fsys_poll(vc, false);
 		if (READ_ONCE(vc->kreq))
 			vc_khrn_serve(vc);
 		if (READ_ONCE(vc->bl_pending)) {
@@ -2927,6 +3548,8 @@ struct vc_khrn_req {
 	u8 *bulk;
 	u32 sizes[VC_KHRN_MAX_PIECES];
 	u8 reply[0x200];
+	u8 *rx_buf;
+	u32 rx_size;
 	int ret;
 	struct completion done;
 };
@@ -2940,6 +3563,26 @@ static void vc_khrn_serve(struct vc *vc)
 	u32 i, off;
 	int ret = vc->transport_error;
 
+	if (r->fourcc == FCC_CTRL) {
+		if (!ret)
+			ret = vchi_open_flags(vc, get_unaligned_le32(r->msg),
+					      get_unaligned_le32(r->msg + 4));
+		r->reply_len = 0;
+		r->ret = ret;
+		WRITE_ONCE(vc->kreq, NULL);
+		complete(&r->done);
+		return;
+	}
+	if (r->rx_buf) {
+		if (!ret)
+			ret = vchi_bulk_rx(vc, r->fourcc, r->msg, r->len,
+					   r->rx_buf, r->rx_size);
+		r->reply_len = 0;
+		r->ret = ret;
+		WRITE_ONCE(vc->kreq, NULL);
+		complete(&r->done);
+		return;
+	}
 	if (r->fourcc == FCC_UPDH) {
 		if (!ret)
 			ret = vc_update_wait(vc, get_unaligned_le32(r->msg));
@@ -2953,7 +3596,8 @@ static void vc_khrn_serve(struct vc *vc)
 		complete(&r->done);
 		return;
 	}
-	if (!ret && !vc->khrn_open) {
+	if (!ret && !vc->khrn_open && r->fourcc != FCC_RCAM &&
+	    r->fourcc != FCC_STIO) {
 		/* small bulks go inline like BFMX (open answer flags 0xd) */
 		ret = vchi_open_flags(vc, FCC_KHRN, 0x1c);
 		if (!ret)
@@ -2962,6 +3606,8 @@ static void vc_khrn_serve(struct vc *vc)
 			ret = vchi_open(vc, FCC_KHAN);
 		vc->khrn_open = !ret;
 	}
+	if (r->reply_max)
+		vc_late_settle(vc, r->fourcc == FCC_DISP ? &vc->disp_late : &vc->khrn_late);
 	*seen = false;
 	if (!ret)
 		ret = vchi_send(vc, r->fourcc, r->msg, r->len);
@@ -2977,8 +3623,13 @@ static void vc_khrn_serve(struct vc *vc)
 		}
 		ret = vchi_bulk_tx(vc, r->fourcc, data, r->sizes[i]);
 	}
-	if (!ret && r->reply_max)
-		ret = vchi_pump(vc, 2000, seen);
+	if (!ret && r->reply_max) {
+		/* 2 s was too short while the camera loads its code */
+		ret = vchi_pump(vc, 5000, seen);
+		if (ret == -ETIMEDOUT)
+			vc_late_owe(r->fourcc == FCC_DISP ? &vc->disp_late : &vc->khrn_late,
+				    jiffies, VC_LATE_WINDOW);
+	}
 	r->reply_len = 0;
 	if (!ret && r->reply_max) {
 		if (r->fourcc == FCC_DISP) {
@@ -3084,6 +3735,125 @@ static const struct file_operations vc_khrn_fops = {
 	.unlocked_ioctl = vc_khrn_ioctl,
 };
 
+/* ---- client modules (videocore.h) ---- */
+
+static struct vc *vc_client;
+
+struct device *vc_client_get(void)
+{
+	struct vc *vc = READ_ONCE(vc_client);
+
+	return vc && READ_ONCE(vc->ready) ? get_device(vc->dev) : NULL;
+}
+EXPORT_SYMBOL_GPL(vc_client_get);
+
+static int vc_client_run(struct vc *vc, struct vc_khrn_req *r)
+{
+	int ret;
+
+	init_completion(&r->done);
+	mutex_lock(&vc->khrn_lock);
+	ret = READ_ONCE(vc->transport_error);
+	if (!ret) {
+		WRITE_ONCE(vc->kreq, r);
+		wake_up(&vc->wq);
+		/* uninterruptible: the thread owns r until it completes */
+		wait_for_completion(&r->done);
+		ret = r->ret;
+	}
+	mutex_unlock(&vc->khrn_lock);
+	return ret;
+}
+
+int vc_client_msg(struct device *dev, u32 fourcc, const void *msg, u32 len,
+		  u32 *reply)
+{
+	struct vc *vc = dev_get_drvdata(dev);
+	struct vc_khrn_req *r;
+	int ret;
+
+	if (fourcc != FCC_RCAM && fourcc != FCC_DISP && fourcc != FCC_UPDH &&
+	    fourcc != FCC_CTRL && fourcc != FCC_STIO)
+		return -EINVAL;
+	if (!len || len > VCHI_MAX_MSG || (fourcc == FCC_UPDH && len != 4) ||
+	    (fourcc == FCC_CTRL && len != 8))
+		return -EINVAL;
+	r = kzalloc(sizeof(*r), GFP_KERNEL);
+	if (!r)
+		return -ENOMEM;
+	r->fourcc = fourcc;
+	r->len = len;
+	r->reply_max = reply && fourcc == FCC_DISP ? 4 : 0;
+	memcpy(r->msg, msg, len);
+	ret = vc_client_run(vc, r);
+	if (!ret && r->reply_max)
+		*reply = r->reply_len == 4 ? get_unaligned_le32(r->reply) : 0;
+	kfree(r);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(vc_client_msg);
+
+int vc_client_bulk_rx(struct device *dev, u32 fourcc, const void *msg, u32 len,
+		      void *buf, u32 size)
+{
+	struct vc *vc = dev_get_drvdata(dev);
+	struct vc_khrn_req *r;
+	int ret;
+
+	if ((fourcc != FCC_STIO && fourcc != FCC_RCAM) || len > VCHI_MAX_MSG || !size)
+		return -EINVAL;
+	r = kzalloc(sizeof(*r), GFP_KERNEL);
+	if (!r)
+		return -ENOMEM;
+	r->fourcc = fourcc;
+	r->len = len;
+	if (len)
+		memcpy(r->msg, msg, len);
+	r->rx_buf = buf;
+	r->rx_size = size;
+	ret = vc_client_run(vc, r);
+	kfree(r);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(vc_client_bulk_rx);
+
+void vc_client_listen(struct device *dev,
+		      void (*fn)(void *ctx, u32 fourcc, const u8 *msg, u32 len),
+		      void *ctx)
+{
+	struct vc *vc = dev_get_drvdata(dev);
+
+	spin_lock(&vc->client_lock);
+	vc->client_fn = fn;
+	vc->client_ctx = ctx;
+	spin_unlock(&vc->client_lock);
+}
+EXPORT_SYMBOL_GPL(vc_client_listen);
+
+u32 vc_client_display(struct device *dev)
+{
+	struct vc *vc = dev_get_drvdata(dev);
+
+	return vc->display;
+}
+EXPORT_SYMBOL_GPL(vc_client_display);
+
+int vc_client_fsys(struct device *dev)
+{
+	struct vc *vc = dev_get_drvdata(dev);
+	unsigned long end = jiffies + 15 * HZ;
+
+	WRITE_ONCE(fsys, true);
+	wake_up(&vc->wq);
+	while (!READ_ONCE(vc->fsys_up)) {
+		if (!READ_ONCE(fsys) || time_after(jiffies, end))
+			return -EIO;
+		msleep(20);
+	}
+	return 0;
+}
+EXPORT_SYMBOL_GPL(vc_client_fsys);
+
 /* ---- platform ---- */
 
 /* low ram right after the kernel (mach-rapuyama/lowmem.c), the gfx dma
@@ -3132,8 +3902,10 @@ static int rapuyama_videocore_probe(struct platform_device *pdev)
 	spin_lock_init(&vc->band_lock);
 	mutex_init(&vc->fb_lock);
 	mutex_init(&vc->khrn_lock);
+	spin_lock_init(&vc->client_lock);
 	vc->band_y0 = VC_H;	/* empty band = push everything */
 	platform_set_drvdata(pdev, vc);
+	WRITE_ONCE(vc_client, vc);
 
 	/* the gfx DMA engine shares the area, so no exclusive request */
 	vc->bus = devm_platform_ioremap_resource(pdev, 0);
@@ -3266,12 +4038,16 @@ err_fb:
 static void rapuyama_videocore_remove(struct platform_device *pdev)
 {
 	struct vc *vc = platform_get_drvdata(pdev);
+	unsigned int i;
 
+	WRITE_ONCE(vc_client, NULL);
 	if (vc->misc.this_device)
 		misc_deregister(&vc->misc);
 	drm_dev_unplug(&vc->drm);
 	drm_atomic_helper_shutdown(&vc->drm);
 	kthread_stop(vc->thread);
+	for (i = 0; i < VC_FSYS_FILES; i++)
+		release_firmware(vc->fsys_file[i]);
 	vc_dma_irq_stop(vc);
 	vc_push_free(vc);
 	vfree(vc->fb);

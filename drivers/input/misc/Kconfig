@@ -464,6 +464,13 @@ config INPUT_CM109
 	  To compile this driver as a module, choose M here: the module will be
 	  called cm109.
 
+config INPUT_RAPUYAMA_JACK
+	tristate "Nokia E6 (RapuYama) headphone jack"
+	depends on RAPUYAMA_WATCHDOG && OF
+	help
+	  Polled SW_HEADPHONE_INSERT switch for the 3.5 mm jack of the
+	  Nokia E6, read from the gazoo pmic adc.
+
 config INPUT_REGULATOR_HAPTIC
 	tristate "Regulator haptics support"
 	depends on REGULATOR

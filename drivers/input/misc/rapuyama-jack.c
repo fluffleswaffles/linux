@@ -11,7 +11,7 @@
 #include <linux/platform_device.h>
 #include <linux/soc/rapuyama-pmic.h>
 
-#define RJ_POLL_MS	250
+#define RJ_POLL_MS	500
 #define RJ_PLUGGED	512	/* raw below = a plug in */
 
 struct rapuyama_jack {

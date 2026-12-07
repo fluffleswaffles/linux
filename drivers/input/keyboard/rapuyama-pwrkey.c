@@ -9,7 +9,7 @@
 #include <linux/platform_device.h>
 #include <linux/soc/rapuyama-pmic.h>
 
-#define RP_POLL_MS	50
+#define RP_POLL_MS	100
 
 static void rapuyama_pwrkey_poll(struct input_dev *input)
 {

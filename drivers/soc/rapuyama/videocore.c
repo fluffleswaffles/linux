@@ -39,6 +39,7 @@
 #include <linux/io.h>
 #include <linux/iopoll.h>
 #include <linux/kthread.h>
+#include <linux/sched.h>
 #include <linux/miscdevice.h>
 #include <linux/mutex.h>
 #include <linux/module.h>
@@ -4013,6 +4014,7 @@ static int rapuyama_videocore_probe(struct platform_device *pdev)
 		ret = PTR_ERR(vc->thread);
 		goto err_fb;
 	}
+	set_user_nice(vc->thread, -5);
 	ret = drm_dev_register(&vc->drm, 0);
 	if (ret)
 		goto err_thread;

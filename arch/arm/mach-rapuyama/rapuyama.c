@@ -749,6 +749,7 @@ late_initcall(rapuyama_shm_init);
 #define RY_ISAH_SIZE	0x5000
 #define RY_ISAH_L1	0x400		/* word index of the 16 kb L1 copy */
 #define RY_ISAH_MAGIC	0x48415349
+#define RY_ISAH_IWAI	0x49574149	/* the booter waited, 0xf9..0xfc */
 #define RY_CALIB	0x100		/* word index of the phase calibration */
 #define RY_CALIB_MAGIC	0x424c4143	/* 'CALB' */
 
@@ -801,6 +802,9 @@ static int __init rapuyama_isah_init(void)
 	for (i = 0; i < 6; i++)
 		pr_info("rapuyama: isah cb[%d]=%08x pa=%08x\n", i, h[0x10 + i], h[0xf0 + i]);
 	pr_info("rapuyama: isah obj=%08x pa=%08x\n", h[0x18], h[0xf6]);
+	if (h[0xf8] == RY_ISAH_IWAI)
+		pr_info("rapuyama: isah karap wait %u ms (%s), dsp doorbell wait %u ms, doorbell %08x at the jump\n",
+			h[0xf9], h[0xfa] ? "still inside" : "out", h[0xfb], h[0xfc]);
 	for (i = 0; i < 0x40; i += 8)
 		pr_info("rapuyama: isah obj+%02x: %08x %08x %08x %08x %08x %08x %08x %08x\n",
 			i * 4, h[0x20 + i], h[0x21 + i], h[0x22 + i], h[0x23 + i],

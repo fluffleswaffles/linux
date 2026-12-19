@@ -943,6 +943,8 @@ static int vc_rx(struct vc *vc, u8 *buf, u32 max, u32 *len,
 		first = false;
 		if (c == n)
 			break;
+		/* a vga camera frame is ~100 ms of pio: the modem runtime must answer the dsp every 10 ms */
+		cond_resched();
 		/* a message is coming: the rest gets the normal wait */
 		end = jiffies + msecs_to_jiffies(timeout_ms ? timeout_ms : 20);
 	}
@@ -1761,6 +1763,7 @@ static int vchi_bulk_answer(struct vc *vc, u32 fourcc, struct vc_bulk_req *req,
 				    done + piece == rx_size ? 3 : 1);
 		if (ret)
 			return ret;
+		cond_resched();
 	}
 	return 0;
 }

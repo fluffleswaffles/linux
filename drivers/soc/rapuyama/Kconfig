@@ -35,3 +35,13 @@ config SOC_RAPUYAMA_MDI
 	  This driver does not reset or cold-initialize the modem or its DSP.
 
 	  If unsure, say N.
+
+config SOC_RAPUYAMA_SIM_BRIDGE
+	tristate "Nokia E6 SIM controller bridge for the modem runtime"
+	depends on ARCH_RAPUYAMA && OF && RAPUYAMA_WATCHDOG
+	help
+	  /dev/rapuyama-sim: the SIM controller registers, its six irqs and
+	  the modem's SIM bits in the PMIC, for the isasw runtime that runs
+	  the modem firmware in userspace. Only one opener at a time.
+
+	  If unsure, say N.

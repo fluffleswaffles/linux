@@ -207,6 +207,21 @@ int rapuyama_pmic_adc(unsigned int ch, u16 *raw)
 }
 EXPORT_SYMBOL_GPL(rapuyama_pmic_adc);
 
+/* for drivers/soc/rapuyama/sim_bridge.c: the modem's own pmic registers */
+int rapuyama_pmic_reg(u32 dev, u32 reg, u16 *val, bool write)
+{
+	struct rapuyama_wdt *rw = READ_ONCE(rapuyama_pmic);
+
+	if (!rw)
+		return -EPROBE_DEFER;
+	if (dev < 1 || dev > 2 || reg >= 32)
+		return -EINVAL;
+	if (write)
+		return rapuyama_cbus_write(rw, dev, reg, *val);
+	return rapuyama_cbus_read(rw, dev, reg, val);
+}
+EXPORT_SYMBOL_GPL(rapuyama_pmic_reg);
+
 #define PMIC_REG_STATUS	0x16
 #define PMIC_PWRKEY	BIT(0)
 

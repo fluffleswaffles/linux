@@ -277,6 +277,11 @@ static bool anc_bulk = true;
 module_param(anc_bulk, bool, 0644);
 MODULE_PARM_DESC(anc_bulk, "receive the makernote bulk before 0x51 = 0 (Symbian's); 0: only send 0x51");
 
+#define REAR_STILL_FALLBACK	(2592 << 16 | 1944)
+static unsigned int rear_still = 3264 << 16 | 2448;
+module_param(rear_still, uint, 0644);
+MODULE_PARM_DESC(rear_still, "rear camera still size, width << 16 | height");
+
 static unsigned int capture_timeout = 60;
 module_param(capture_timeout, uint, 0644);
 MODULE_PARM_DESC(capture_timeout, "seconds a photo may take in all, however the stream trickles");
@@ -1195,7 +1200,7 @@ static int vccam_start(struct vccam_start *s)
 	c[5] = 1;
 	c[6] = which;
 	c[7] = 9;
-	c[8] = which == VCCAM_REAR ? 0x0cc00990 : 640 << 16 | 480;
+	c[8] = which == VCCAM_REAR ? rear_still : 640 << 16 | 480;
 	c[10] = 0x10002;
 	c[11] = 0x46;
 	c[12] = 2;
@@ -1211,10 +1216,17 @@ static int vccam_start(struct vccam_start *s)
 	c[22] = 1;
 	c[30] = 0x32;
 	c[31] = 1;
+retry:
 	cam.handle = 0;
 	cam.create_cookie = next_cookie();
 	ret = rcam_call(RCAM_CREATE, cam.create_cookie, 0, 0, video ? video_create : c,
 			video ? ARRAY_SIZE(video_create) : ARRAY_SIZE(c), 30000, &st);
+	if (!ret && st == 2 && !video && which == VCCAM_REAR && c[8] != REAR_STILL_FALLBACK) {
+		dev_warn(cam.vc, "camera: no VC memory for %ux%u stills, %ux%u\n", c[8] >> 16,
+			 c[8] & 0xffff, REAR_STILL_FALLBACK >> 16, REAR_STILL_FALLBACK & 0xffff);
+		c[8] = REAR_STILL_FALLBACK;
+		goto retry;
+	}
 	if (ret == -ETIMEDOUT) {
 		/* the VC may still finish it: the next start destroys that one */
 		spin_lock_irqsave(&cam.reply_lock, flags);
@@ -1245,6 +1257,9 @@ static int vccam_start(struct vccam_start *s)
 	    which == VCCAM_REAR ? ARRAY_SIZE(rear_props) : ARRAY_SIZE(front_props);
 	for (i = 0; i < n; i++) {
 		u32 kv[2] = { props[i].key, props[i].value };
+
+		if (kv[0] == 0x13 && which == VCCAM_REAR && !video)
+			kv[1] = c[8];
 
 		ret = rcam_call(RCAM_SET_PROP, next_cookie(), 0, props[i].tag, kv,
 				2, 1000, &st);

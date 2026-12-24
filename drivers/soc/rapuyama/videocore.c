@@ -258,6 +258,11 @@ static unsigned int debug = 1;
 module_param(debug, uint, 0644);
 MODULE_PARM_DESC(debug, "log VCHI messages: 1 = bring-up and first frame, 2 = all");
 
+/* destroy by pid is not tried yet */
+static bool khrn_reap;
+module_param(khrn_reap, bool, 0644);
+MODULE_PARM_DESC(khrn_reap, "free the VC objects of killed GL clients");
+
 /* CTRL type 2 from the VC: {2, fourcc, size, u8 channel, ?, rx size, offset} */
 struct vc_bulk_req {
 	u32 fourcc;
@@ -433,6 +438,7 @@ struct vc {
 	bool brx_hdr;
 
 	struct vc_late disp_late, khrn_late, bufm_late;
+	unsigned int client_poll;	/* ms */
 	unsigned long rx_last;
 	int tx_credits_max;
 	bool fsys_serving, fsys_nested;
@@ -2813,6 +2819,7 @@ static void vc_disp_probe(struct vc *vc)
 
 /* khronos rpc on KHRN, the rpi merge buffer: a make current first, then the calls */
 #define KHRN_MAKECURRENT 0x4008
+#define KHRN_DESTROY_PID 0x4022
 #define KHRN_CREATE_GLES20 0x4002
 #define KHRN_DESTROY_GL 0x4005
 #define KHRN_PID 0x6e6f6b69	/* any client id */
@@ -3142,9 +3149,11 @@ static void vc_khrn_serve(struct vc *vc);
 /* the rx has no interrupt: 2 ms polls while the VC talks, 20 ms after 100 ms of quiet */
 static unsigned int vc_poll_ms(struct vc *vc)
 {
+	unsigned int ms = vc->panel_asleep ? 1000 : 50, client = READ_ONCE(vc->client_poll);
+
 	if (vc->fsys_nopen)
-		return time_before(jiffies, vc->rx_last + msecs_to_jiffies(100)) ? 2 : 20;
-	return vc->panel_asleep ? 1000 : 50;
+		ms = time_before(jiffies, vc->rx_last + msecs_to_jiffies(100)) ? 2 : 20;
+	return client ? min(ms, client) : ms;
 }
 
 static int vc_thread(void *arg)
@@ -3650,9 +3659,58 @@ static void vc_khrn_serve(struct vc *vc)
 	complete(&r->done);
 }
 
+struct vc_khrn_client {
+	struct vc *vc;
+	u32 pid;
+};
+
+static int vc_client_run(struct vc *vc, struct vc_khrn_req *r);
+
+static int vc_khrn_open(struct inode *inode, struct file *f)
+{
+	struct vc_khrn_client *c = kzalloc(sizeof(*c), GFP_KERNEL);
+
+	if (!c)
+		return -ENOMEM;
+	c->vc = container_of(f->private_data, struct vc, misc);
+	c->pid = task_tgid_nr(current);
+	f->private_data = c;
+	return 0;
+}
+
+static void vc_khrn_reap(struct vc *vc, u32 pid)
+{
+	const u32 m[] = { KHRN_MAKECURRENT, pid, 0, 0, 0, 0, 0, 0, 0,
+			  KHRN_DESTROY_PID, pid, 0 };
+	struct vc_khrn_req *r = kzalloc(sizeof(*r), GFP_KERNEL);
+	unsigned int i;
+
+	if (!r)
+		return;
+	r->fourcc = FCC_KHRN;
+	r->len = sizeof(m);
+	for (i = 0; i < ARRAY_SIZE(m); i++)
+		put_unaligned_le32(m[i], r->msg + i * 4);
+	if (vc_client_run(vc, r))
+		dev_warn(vc->dev, "khrn: pid %u not cleaned up\n", pid);
+	kfree(r);
+}
+
+static int vc_khrn_release(struct inode *inode, struct file *f)
+{
+	struct vc_khrn_client *c = f->private_data;
+
+	if (khrn_reap && (current->flags & PF_EXITING) &&
+	    task_tgid_nr(current) == c->pid && READ_ONCE(c->vc->khrn_open))
+		vc_khrn_reap(c->vc, c->pid);
+	kfree(c);
+	return 0;
+}
+
 static long vc_khrn_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 {
-	struct vc *vc = container_of(f->private_data, struct vc, misc);
+	struct vc_khrn_client *c = f->private_data;
+	struct vc *vc = c->vc;
 	struct vc_khrn_msg m;
 	struct vc_khrn_req *r;
 	u32 i, total;
@@ -3736,6 +3794,8 @@ out:
 
 static const struct file_operations vc_khrn_fops = {
 	.owner = THIS_MODULE,
+	.open = vc_khrn_open,
+	.release = vc_khrn_release,
 	.unlocked_ioctl = vc_khrn_ioctl,
 };
 
@@ -3833,6 +3893,14 @@ void vc_client_listen(struct device *dev,
 	spin_unlock(&vc->client_lock);
 }
 EXPORT_SYMBOL_GPL(vc_client_listen);
+
+void vc_client_poll(struct device *dev, unsigned int ms)
+{
+	struct vc *vc = dev_get_drvdata(dev);
+
+	WRITE_ONCE(vc->client_poll, ms);
+}
+EXPORT_SYMBOL_GPL(vc_client_poll);
 
 u32 vc_client_display(struct device *dev)
 {

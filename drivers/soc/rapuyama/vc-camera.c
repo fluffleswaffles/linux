@@ -48,18 +48,24 @@
 
 #define STIO_HDR	0x14
 #define STIO_DONE	1
+#define STIO_OPEN	2
 #define STIO_END	3
 #define STIO_PUSH	5
 #define STIO_READ	6
 #define STIO_CHUNK	0x40000
 
-#define EV_QUEUE	32
+#define EV_QUEUE	128
 #define EV_PUSH		0
 #define EV_END		1
 #define EV_ANC		2
+#define EV_VIDEO	3
+#define EV_VIDEO_END	4
 
 #define DATA_CMD	0x8
 #define DATA_FRAME	1
+#define DATA_VIDEO	6
+#define DATA_FLAGS	0xc
+#define DATA_VIDEO_END	0x4
 #define DATA_ANC_SIZE	(0x28 + 0x22)
 #define ANC_MAX		0x1000
 
@@ -74,6 +80,9 @@
 #define PROP_VIDEO_STOP	0x3a
 #define VIDEO_RING	(4 << 20)
 #define VIDEO_QUIET	(HZ * 3 / 10)
+
+#define POLL_VIEW	10	/* ms */
+#define POLL_RECORD	4
 
 struct vccam_prop_init {
 	u32 key, value, tag;
@@ -263,7 +272,7 @@ struct vccam {
 	u32 ring_head, ring_tail;
 	u32 rec_bytes, rec_dropped;
 	int rec_err;
-	bool rec_stop_failed;
+	bool rec_stop_failed, rec_end;
 };
 
 static struct vccam cam;
@@ -368,6 +377,8 @@ static void stio_listen(const u8 *msg, u32 len)
 	if (len < STIO_HDR)
 		return;
 	op = get_unaligned_le32(msg + 8);
+	if (READ_ONCE(cam.video))
+		return;
 	if (op != STIO_END && (op != STIO_PUSH || len < STIO_HDR + 4))
 		return;
 	spin_lock_irqsave(&cam.reply_lock, flags);
@@ -390,6 +401,23 @@ static void vccam_listen(void *ctx, u32 fourcc, const u8 *msg, u32 len)
 	if (len < RCAM_HDR)
 		return;
 	cmd = get_unaligned_le32(msg + 0xc);
+	if (cmd == RCAM_DATA && READ_ONCE(cam.video)) {
+		u32 size, flags_w;
+
+		if (len < RCAM_HDR + DATA_FLAGS + 4 ||
+		    get_unaligned_le32(msg + RCAM_HDR + DATA_CMD) != DATA_VIDEO)
+			return;
+		size = get_unaligned_le32(msg + RCAM_HDR);
+		flags_w = get_unaligned_le32(msg + RCAM_HDR + DATA_FLAGS);
+		spin_lock_irqsave(&cam.reply_lock, flags);
+		if (size)
+			ev_queue(EV_VIDEO, size);
+		if (flags_w & DATA_VIDEO_END)
+			ev_queue(EV_VIDEO_END, 0);
+		spin_unlock_irqrestore(&cam.reply_lock, flags);
+		schedule_work(&cam.stio_work);
+		return;
+	}
 	if (cmd == RCAM_DATA) {
 		if (len >= RCAM_HDR + DATA_ANC_SIZE + 2 &&
 		    get_unaligned_le32(msg + RCAM_HDR + DATA_CMD) == DATA_FRAME &&
@@ -627,11 +655,28 @@ static void vccam_work(struct work_struct *w)
 	}
 }
 
+static void stio_msg(__le32 *m, u32 op, u32 arg)
+{
+	m[0] = cpu_to_le32(1);
+	m[1] = cpu_to_le32(1);
+	m[2] = cpu_to_le32(op);
+	m[3] = cpu_to_le32(++cam.stio_token);
+	m[4] = cpu_to_le32(4);
+	m[5] = cpu_to_le32(arg);
+}
+
 static int stio_send(u32 op, u32 arg)
 {
-	__le32 m[6] = { cpu_to_le32(1), cpu_to_le32(1), cpu_to_le32(op),
-			cpu_to_le32(++cam.stio_token), cpu_to_le32(4),
-			cpu_to_le32(arg) };
+	__le32 m[6];
+
+	stio_msg(m, op, arg);
+	return vc_client_msg(cam.vc, VC_FCC_STIO, m, sizeof(m), NULL);
+}
+
+static int stio_open(void)
+{
+	__le32 m[5] = { cpu_to_le32(1), cpu_to_le32(1), cpu_to_le32(STIO_OPEN),
+			cpu_to_le32(++cam.stio_token) };
 
 	return vc_client_msg(cam.vc, VC_FCC_STIO, m, sizeof(m), NULL);
 }
@@ -706,15 +751,19 @@ static void ring_put(const u8 *p, u32 n)
 
 static void video_chunk(u32 size)
 {
+	__le32 m[6];
 	int ret;
 
-	if (stio_send(STIO_READ, size)) {
-		dev_err(cam.vc, "camera: video chunk %u: read request failed\n", size);
-		cam.rec_err = -EIO;
+	if (READ_ONCE(cam.rec_err))
+		return;
+	if (size > STIO_CHUNK) {
+		dev_err(cam.vc, "camera: video chunk of %u bytes\n", size);
+		cam.rec_err = -EPROTO;
 		wake_up(&cam.wq);
 		return;
 	}
-	ret = vc_client_bulk_rx(cam.vc, VC_FCC_STIO, NULL, 0, cam.scratch, size);
+	stio_msg(m, STIO_READ, size);
+	ret = vc_client_bulk_rx(cam.vc, VC_FCC_STIO, m, sizeof(m), cam.scratch, size);
 	if (ret < 0) {
 		dev_err(cam.vc, "camera: video chunk %u -> %d\n", size, ret);
 		cam.rec_err = ret;
@@ -728,17 +777,6 @@ static void stio_chunk(u32 size)
 {
 	u8 *to;
 	int ret;
-
-	if (cam.video) {
-		if (size && size <= STIO_CHUNK) {
-			video_chunk(size);
-			return;
-		}
-		dev_err(cam.vc, "camera: video chunk of %u bytes\n", size);
-		cam.rec_err = -EPROTO;
-		wake_up(&cam.wq);
-		return;
-	}
 
 	if (!size || size > STIO_CHUNK) {
 		dev_warn(cam.vc, "camera: STIO chunk of %u bytes\n", size);
@@ -791,6 +829,10 @@ static void stio_work(struct work_struct *w)
 			stio_chunk(arg);
 		} else if (type == EV_ANC) {
 			anc_fetch(arg);
+		} else if (type == EV_VIDEO) {
+			video_chunk(arg);
+		} else if (type == EV_VIDEO_END) {
+			WRITE_ONCE(cam.rec_end, true);
 		} else {
 			bool now;
 
@@ -798,8 +840,8 @@ static void stio_work(struct work_struct *w)
 			spin_lock_irqsave(&cam.reply_lock, flags);
 			cam.stio_end++;
 			/* without op 1 after a stream's op 3 the VC never starts the thumbnail and stops answering RCAM */
-			now = !cam.video && (cam.stio_end == 1 || !READ_ONCE(cam.cap_open));
-			if (!cam.video && !now)
+			now = cam.stio_end == 1 || !READ_ONCE(cam.cap_open);
+			if (!now)
 				cam.end_ack_owed = true;
 			spin_unlock_irqrestore(&cam.reply_lock, flags);
 			if (now)
@@ -958,10 +1000,13 @@ static int video_start(void)
 	cam.rec_bytes = 0;
 	cam.rec_dropped = 0;
 	cam.rec_err = 0;
+	cam.rec_end = false;
 	cam.recording = true;
 	mutex_unlock(&cam.ring_lock);
+	vc_client_poll(cam.vc, POLL_RECORD);
 	ret = set_prop(PROP_PREPARE, 0) ?: set_prop_tag(PROP_RECORD, 1, 0x10028);
 	if (ret) {
+		vc_client_poll(cam.vc, POLL_VIEW);
 		dev_err(cam.vc, "camera: record start -> %d\n", ret);
 		mutex_lock(&cam.ring_lock);
 		cam.recording = false;
@@ -981,12 +1026,14 @@ static void video_settle(unsigned int ms)
 {
 	unsigned long end = jiffies + msecs_to_jiffies(ms);
 
-	while (!video_quiet() && time_before(jiffies, end))
+	while (!(READ_ONCE(cam.rec_end) && !READ_ONCE(cam.stio_busy)) && !video_quiet() &&
+	       time_before(jiffies, end))
 		msleep(20);
 }
 
 static int video_stop(void)
 {
+	static const u32 stop[2] = { PROP_VIDEO_STOP, 0xd };
 	int ret;
 
 	if (!cam.recording && !cam.rec_stop_failed)
@@ -998,7 +1045,9 @@ static int video_stop(void)
 	ret = set_prop_tag(PROP_RECORD, 0, 0x10028);
 	WRITE_ONCE(cam.cap_last, jiffies);
 	video_settle(3000);
-	if (set_prop(PROP_VIDEO_STOP, 0xd) || set_prop_tag(PROP_RECORD, 0, 0x10028))
+	/* it doersnt answers 0x3a for some reason */
+	if (rcam_send(RCAM_SET_PROP, cam.handle, next_cookie(), 0, 0, stop, 2) ||
+	    set_prop_tag(PROP_RECORD, 0, 0x10028))
 		ret = ret ?: -EIO;
 	video_settle(1000);
 	flush_work(&cam.stio_work);
@@ -1007,6 +1056,7 @@ static int video_stop(void)
 	mutex_unlock(&cam.ring_lock);
 	wake_up(&cam.wq);
 	cam.rec_stop_failed = ret;
+	vc_client_poll(cam.vc, POLL_VIEW);
 	if (ret)
 		dev_err(cam.vc, "camera: record stop -> %d\n", ret);
 	return ret;
@@ -1047,6 +1097,7 @@ static void vccam_reset(void)
 {
 	unsigned long flags;
 
+	vc_client_poll(cam.vc, 0);
 	spin_lock_irqsave(&cam.reply_lock, flags);
 	cam.live = false;
 	cam.stopping = false;
@@ -1248,10 +1299,19 @@ retry:
 	cam.video = video;
 	cam.frames = 0;
 	cam.nshown = 0;
+	vc_client_poll(cam.vc, POLL_VIEW);
 	spin_lock_irqsave(&cam.reply_lock, flags);
 	cam.live = true;
 	spin_unlock_irqrestore(&cam.reply_lock, flags);
 
+	if (video) {
+		ret = stio_open();
+		if (ret) {
+			dev_err(cam.vc, "camera: stream open -> %d\n", ret);
+			vccam_stop();
+			return ret;
+		}
+	}
 	props = video ? video_props : which == VCCAM_REAR ? rear_props : front_props;
 	n = video ? ARRAY_SIZE(video_props) :
 	    which == VCCAM_REAR ? ARRAY_SIZE(rear_props) : ARRAY_SIZE(front_props);
@@ -1452,6 +1512,7 @@ static void __exit vccam_exit(void)
 	vccam_stop();
 	mutex_unlock(&cam.lock);
 	vc_client_listen(cam.vc, NULL, NULL);
+	vc_client_poll(cam.vc, 0);
 	cancel_work_sync(&cam.work);
 	cancel_work_sync(&cam.stio_work);
 	vfree(cam.cap);

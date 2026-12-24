@@ -26,5 +26,6 @@ void vc_client_listen(struct device *dev,
 		      void *ctx);
 u32 vc_client_display(struct device *dev);
 int vc_client_fsys(struct device *dev);
+void vc_client_poll(struct device *dev, unsigned int ms);
 
 #endif

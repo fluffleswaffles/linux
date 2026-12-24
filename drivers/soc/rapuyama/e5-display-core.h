@@ -91,6 +91,21 @@ static inline void e5d_write_px(u8 *p, u32 cpp, u32 xrgb)
 	}
 }
 
+/* true when the two byte ranges differ; word compare when both are word aligned */
+static inline bool e5d_rows_differ(const u8 *a, const u8 *b, u32 len)
+{
+	if (!((((unsigned long)a) | ((unsigned long)b) | len) & 3)) {
+		const u32 *pa = (const u32 *)a, *pb = (const u32 *)b;
+		u32 i, n = len / 4;
+
+		for (i = 0; i < n; i++)
+			if (pa[i] != pb[i])
+				return true;
+		return false;
+	}
+	return memcmp(a, b, len) != 0;
+}
+
 /*
  * Convert src rows y0..y1, columns x0..x1, into the dst format. Each row is
  * built in row_tmp (at least (x1 - x0) * dst_cpp bytes) and written to dst
@@ -106,6 +121,26 @@ static inline void e5d_copy_rows(u8 *dst, u32 dst_pitch, u32 dst_cpp,
 	if (x0 >= x1)
 		return;
 	len = (x1 - x0) * dst_cpp;
+
+	/*
+	 * Same format on both sides (the rgb565 mode with a 16 bit fbdev, or
+	 * XRGB8888 to XRGB8888): no per-pixel conversion, which used to turn every
+	 * RGB565 pixel into XRGB8888 and back. Rows are compared a word at a time
+	 * (the kernel's memcmp on ARM is a byte loop) and copied only when they
+	 * differ.
+	 */
+	if (src_cpp == dst_cpp) {
+		for (y = y0; y < y1; y++) {
+			const u8 *s = src + (size_t)y * src_pitch + (size_t)x0 * src_cpp;
+			u8 *d = dst + (size_t)y * dst_pitch + (size_t)x0 * dst_cpp;
+
+			if (e5d_rows_differ(d, s, len)) {
+				memcpy(d, s, len);
+				e5d_band_add(changed, y, y + 1);
+			}
+		}
+		return;
+	}
 	for (y = y0; y < y1; y++) {
 		const u8 *s = src + (size_t)y * src_pitch + (size_t)x0 * src_cpp;
 		u8 *d = dst + (size_t)y * dst_pitch + (size_t)x0 * dst_cpp;
